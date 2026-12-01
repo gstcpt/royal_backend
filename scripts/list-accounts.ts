@@ -1,5 +1,5 @@
-import { PrismaClient } from '@prisma/client';
-import * as argon2 from 'argon2';
+import { PrismaClient } from "@prisma/client";
+import * as argon2 from "argon2";
 
 const prisma = new PrismaClient();
 
@@ -7,72 +7,74 @@ async function main() {
   // Ensure standard accounts exist for each key role so the user has fully working test accounts
   const standardAccounts = [
     {
-      email: 'root@royal.com.tn',
-      pass: 'RootAdmin2026!',
-      first: 'Master',
-      last: 'Root',
-      role: 'ROOT',
+      email: "root@royalelectro.tn",
+      pass: "RootAdmin2026!",
+      first: "Master",
+      last: "Root",
+      role: "ROOT",
     },
     {
-      email: 'superadmin@royal.com.tn',
-      pass: 'SuperAdmin2026!',
-      first: 'Directeur',
-      last: 'Général',
-      role: 'SUPER_ADMIN',
+      email: "superadmin@royalelectro.tn",
+      pass: "SuperAdmin2026!",
+      first: "Directeur",
+      last: "Général",
+      role: "SUPER_ADMIN",
     },
     {
-      email: 'websitemanager@royal.com.tn',
-      pass: 'AdminStore2026!',
-      first: 'Website',
-      last: 'Manager',
-      role: 'WEBSITE_MANAGER',
+      email: "websitemanager@royalelectro.tn",
+      pass: "AdminStore2026!",
+      first: "Website",
+      last: "Manager",
+      role: "WEBSITE_MANAGER",
     },
     {
-      email: 'client@royal.com.tn',
-      pass: 'ClientPassword2026!',
-      first: 'Amira',
-      last: 'Trabelsi',
-      role: 'CLIENT',
+      email: "client@royalelectro.tn",
+      pass: "ClientPassword2026!",
+      first: "Amira",
+      last: "Trabelsi",
+      role: "CLIENT",
     },
     {
-      email: 'cashier@royal.com.tn',
-      pass: 'Cashier2026!',
-      first: 'Karim',
-      last: 'Mejri',
-      role: 'CASHIER',
+      email: "cashier@royalelectro.tn",
+      pass: "Cashier2026!",
+      first: "Karim",
+      last: "Mejri",
+      role: "CASHIER",
     },
     {
-      email: 'stock@royal.com.tn',
-      pass: 'Stock2026!',
-      first: 'Youssef',
-      last: 'Gharbi',
-      role: 'STOCK_MANAGER',
+      email: "stock@royalelectro.tn",
+      pass: "Stock2026!",
+      first: "Youssef",
+      last: "Gharbi",
+      role: "STOCK_MANAGER",
     },
     {
-      email: 'vendeur@royal.com.tn',
-      pass: 'Vendeur2026!',
-      first: 'Vendeur',
-      last: 'Showroom',
-      role: 'SALESPERSON',
+      email: "vendeur@royalelectro.tn",
+      pass: "Vendeur2026!",
+      first: "Vendeur",
+      last: "Showroom",
+      role: "SALESPERSON",
     },
     {
-      email: 'financier@royal.com.tn',
-      pass: 'Financier2026!',
-      first: 'Financier',
-      last: 'Royal',
-      role: 'ACCOUNTANT',
+      email: "financier@royalelectro.tn",
+      pass: "Financier2026!",
+      first: "Financier",
+      last: "Royal",
+      role: "ACCOUNTANT",
     },
     {
-      email: 'commercial@royal.com.tn',
-      pass: 'Commercial2026!',
-      first: 'Commercial',
-      last: 'Royal',
-      role: 'COMMERCIAL',
+      email: "commercial@royalelectro.tn",
+      pass: "Commercial2026!",
+      first: "Commercial",
+      last: "Royal",
+      role: "COMMERCIAL",
     },
   ];
 
   for (const acc of standardAccounts) {
-    const roleRecord = await prisma.role.findUnique({ where: { name: acc.role } });
+    const roleRecord = await prisma.role.findUnique({
+      where: { name: acc.role },
+    });
     if (!roleRecord) continue;
     const hash = await argon2.hash(acc.pass);
 
@@ -106,7 +108,7 @@ async function main() {
     }
 
     // Also link customer if client
-    if (acc.role === 'CLIENT') {
+    if (acc.role === "CLIENT") {
       await prisma.customer.upsert({
         where: { email: acc.email },
         update: { userId: user.id },
@@ -115,7 +117,7 @@ async function main() {
           email: acc.email,
           firstName: acc.first,
           lastName: acc.last,
-          phone: '+216 98 123 456',
+          phone: "+216 98 123 456",
         },
       });
     }
@@ -131,9 +133,11 @@ async function main() {
     },
   });
 
-  console.log('✅ EXISTING ACCOUNTS:');
+  console.log("✅ EXISTING ACCOUNTS:");
   users.forEach((u) => {
-    console.log(`- ${u.email} | ${u.firstName} ${u.lastName} | Roles: ${u.userRoles.map((r) => r.role.name).join(', ')}`);
+    console.log(
+      `- ${u.email} | ${u.firstName} ${u.lastName} | Roles: ${u.userRoles.map((r) => r.role.name).join(", ")}`,
+    );
   });
 }
 

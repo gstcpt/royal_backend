@@ -84,6 +84,9 @@ export class AuditLogsService {
    */
   async recordLog(dto: CreateAuditLogDto) {
     try {
+      const normalizeJson = (val: any) =>
+        val === null || val === undefined ? null : redactAuditSecrets(val);
+
       return await this.prisma.auditLog.create({
         data: {
           actorId: dto.actorId || null,
@@ -94,9 +97,9 @@ export class AuditLogsService {
           resourceId: dto.resourceId || null,
           tableName: dto.tableName || null,
           description: dto.description || null,
-          before: dto.before || null,
-          after: dto.after || null,
-          diffJson: dto.diffJson || null,
+          before: normalizeJson(dto.before),
+          after: normalizeJson(dto.after),
+          diffJson: normalizeJson(dto.diffJson),
           ipAddress: dto.ipAddress || null,
           userAgent: dto.userAgent || null,
         },

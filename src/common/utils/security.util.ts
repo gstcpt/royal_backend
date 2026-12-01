@@ -7,23 +7,46 @@ const SENSITIVE_KEY_RE =
   /password|passphrase|secret|token|apikey|privatekey|credential|webhooksecret|accesskey|appsecret|app_token|secretkey|authorization|jwt/i;
 
 /**
- * Recursively clones an audit payload while masking sensitive keys (passwords, tokens, API secrets).
+ * Recursively clones an audit payload into plain Prisma-safe JSON while masking sensitive keys.
+ * Converts Date / Decimal / BigInt / custom prototype objects cleanly so Json columns never fail.
  */
 export function redactAuditSecrets(value: any, depth = 0): any {
-  if (value === null || value === undefined) return value ?? null;
+  if (value === null || value === undefined) return null;
   if (depth > 8) return '[TRUNCATED]';
-  if (typeof value !== 'object') return value;
-  if (value instanceof Date) return value;
+  const t = typeof value;
+  if (t === 'function' || t === 'symbol') return undefined;
+  if (t === 'bigint') return value.toString();
+  if (t !== 'object') return value;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
   if (Buffer.isBuffer(value)) return `[BUFFER:${value.length}]`;
   if (Array.isArray(value)) {
-    return value.map((item) => redactAuditSecrets(item, depth + 1));
+    return value.map((item) => {
+      const cleaned = redactAuditSecrets(item, depth + 1);
+      return cleaned === undefined ? null : cleaned;
+    });
+  }
+  if (typeof value.toJSON === 'function') {
+    try {
+      const jsonVal = value.toJSON();
+      if (jsonVal !== value) {
+        return redactAuditSecrets(jsonVal, depth + 1);
+      }
+    } catch {
+      return String(value);
+    }
   }
   const out: Record<string, any> = {};
   for (const [key, val] of Object.entries(value)) {
+    if (key === 'constructor' || typeof val === 'function' || typeof val === 'symbol') {
+      continue;
+    }
     if (SENSITIVE_KEY_RE.test(key)) {
       out[key] = '[PROTECTED]';
     } else {
-      out[key] = redactAuditSecrets(val, depth + 1);
+      const cleaned = redactAuditSecrets(val, depth + 1);
+      if (cleaned !== undefined) {
+        out[key] = cleaned;
+      }
     }
   }
   return out;

@@ -4,27 +4,28 @@ import {
   Injectable,
   NotFoundException,
   UnauthorizedException,
-} from '@nestjs/common';
-import { PrismaService } from '../../database/prisma.service';
-import { InventoryService } from '../inventory/inventory.service';
-import { CouponsService } from '../coupons/coupons.service';
-import { DeliveriesService } from '../deliveries/deliveries.service';
-import { allocateSystemDocumentReference } from '../deliveries/delivery-pricing.helper';
+} from "@nestjs/common";
+import { PrismaService } from "../../database/prisma.service";
+import { InventoryService } from "../inventory/inventory.service";
+import { CouponsService } from "../coupons/coupons.service";
+import { DeliveriesService } from "../deliveries/deliveries.service";
+import { allocateSystemDocumentReference } from "../deliveries/delivery-pricing.helper";
 import {
   generateOrderProofToken,
   verifyOrderProofToken,
-} from '../../common/utils/security.util';
-import { CreateOrderDto } from './dto/create-order.dto';
-import { QueryOrdersDto } from './dto/query-orders.dto';
-import { OrderChannel, OrderStatus, PaymentMethod } from '@royal/shared-types';
+} from "../../common/utils/security.util";
+import { sendMetaCapiEvent } from "../storefront-cms/utils/meta-capi.helper";
+import { CreateOrderDto } from "./dto/create-order.dto";
+import { QueryOrdersDto } from "./dto/query-orders.dto";
+import { OrderChannel, OrderStatus, PaymentMethod } from "@royal/shared-types";
 import {
   DeliveryCalculationMethod,
   DeliveryStatus,
   NotificationType,
   ProductStatus,
   StockTransferStatus,
-} from '@prisma/client';
-import { Decimal } from '@prisma/client/runtime/library';
+} from "@prisma/client";
+import { Decimal } from "@prisma/client/runtime/library";
 
 @Injectable()
 export class OrdersService {
@@ -35,15 +36,21 @@ export class OrdersService {
     private readonly deliveriesService: DeliveriesService,
   ) {}
 
-  async create(dto: CreateOrderDto, userId?: string) {
+  async create(
+    dto: CreateOrderDto,
+    userId?: string,
+    reqCtx?: { clientIp?: string; userAgent?: string; refererUrl?: string },
+  ) {
     if (!dto.items || dto.items.length === 0) {
-      throw new BadRequestException('Le panier de commande est vide.');
+      throw new BadRequestException("Le panier de commande est vide.");
     }
 
     // 1. Resolve Warehouse
     let warehouse = null;
     if (dto.warehouseId) {
-      warehouse = await this.prisma.warehouse.findUnique({ where: { id: dto.warehouseId } });
+      warehouse = await this.prisma.warehouse.findUnique({
+        where: { id: dto.warehouseId },
+      });
     }
     if (!warehouse) {
       warehouse = await this.prisma.warehouse.findFirst({
@@ -51,10 +58,14 @@ export class OrdersService {
       });
     }
     if (!warehouse) {
-      warehouse = await this.prisma.warehouse.findFirst({ where: { isActive: true } });
+      warehouse = await this.prisma.warehouse.findFirst({
+        where: { isActive: true },
+      });
     }
     if (!warehouse) {
-      throw new BadRequestException('Aucun entrepôt actif disponible pour honorer la commande.');
+      throw new BadRequestException(
+        "Aucun entrepôt actif disponible pour honorer la commande.",
+      );
     }
 
     // 2. Resolve Customer (Authenticated vs Guest)
@@ -84,15 +95,16 @@ export class OrdersService {
     // If guest, ensure guest details are provided and ensure customer record exists for foreign key
     if (!customerId && !dto.guestInfo) {
       throw new BadRequestException(
-        'Les informations de contact (email, nom, téléphone) sont obligatoires pour une commande invité.',
+        "Les informations de contact (email, nom, téléphone) sont obligatoires pour une commande invité.",
       );
     }
 
     if (!customerId && dto.guestInfo) {
-      const phoneClean = (dto.guestInfo.phone || '').replace(/\D+/g, '') || String(Date.now());
+      const phoneClean =
+        (dto.guestInfo.phone || "").replace(/\D+/g, "") || String(Date.now());
       const guestEmail = dto.guestInfo.email?.trim()
         ? dto.guestInfo.email.trim().toLowerCase()
-        : `guest.${phoneClean}@royal.com.tn`;
+        : `guest.${phoneClean}@royalelectro.tn`;
       let guestCust = await this.prisma.customer.findUnique({
         where: { email: guestEmail },
       });
@@ -127,14 +139,25 @@ export class OrdersService {
       });
 
       if (!variant) {
-        throw new NotFoundException(`Variante de produit introuvable : ${itemInput.variantId}`);
+        throw new NotFoundException(
+          `Variante de produit introuvable : ${itemInput.variantId}`,
+        );
       }
 
-      if (!variant.isActive || variant.product.status !== ProductStatus.ACTIVE) {
-        throw new BadRequestException(`Le produit "${variant.product.name}" n'est plus actif à la vente.`);
+      if (
+        !variant.isActive ||
+        variant.product.status !== ProductStatus.ACTIVE
+      ) {
+        throw new BadRequestException(
+          `Le produit "${variant.product.name}" n'est plus actif à la vente.`,
+        );
       }
 
-      const rawPrice = variant.sellingPrice ?? variant.product.discountPrice ?? variant.product.sellingPrice ?? variant.product.basePrice;
+      const rawPrice =
+        variant.sellingPrice ??
+        variant.product.discountPrice ??
+        variant.product.sellingPrice ??
+        variant.product.basePrice;
       const unitPrice = new Decimal(rawPrice.toString());
       const lineTotal = unitPrice.times(itemInput.quantity);
       subtotal = subtotal.plus(lineTotal);
@@ -174,17 +197,25 @@ export class OrdersService {
 
       if (couponValRes.valid) {
         appliedCoupon = couponValRes.coupon;
-        isFreeShippingCoupon = Boolean(couponValRes.freeShipping || couponValRes.coupon?.type === 'FREE_SHIPPING');
-        discountAmount = isFreeShippingCoupon ? new Decimal(0) : new Decimal(couponValRes.discountAmount);
+        isFreeShippingCoupon = Boolean(
+          couponValRes.freeShipping ||
+          couponValRes.coupon?.type === "FREE_SHIPPING",
+        );
+        discountAmount = isFreeShippingCoupon
+          ? new Decimal(0)
+          : new Decimal(couponValRes.discountAmount);
       }
     }
 
-    const subtotalAfterDiscount = Decimal.max(0, subtotal.minus(discountAmount));
+    const subtotalAfterDiscount = Decimal.max(
+      0,
+      subtotal.minus(discountAmount),
+    );
 
     const isShowroomPickup =
-      dto.fulfillmentType === 'SHOWROOM_PICKUP' ||
+      dto.fulfillmentType === "SHOWROOM_PICKUP" ||
       Boolean(dto.pickupShowroomId) ||
-      dto.deliveryMethod === 'SHOWROOM_PICKUP';
+      dto.deliveryMethod === "SHOWROOM_PICKUP";
 
     let pickupShowroom: any = null;
     let selectedQuote: any = null;
@@ -204,19 +235,26 @@ export class OrdersService {
         });
       }
       if (!pickupShowroom) {
-        throw new BadRequestException('Aucun showroom actif trouvé pour le retrait en magasin.');
+        throw new BadRequestException(
+          "Aucun showroom actif trouvé pour le retrait en magasin.",
+        );
       }
       shippingAmount = new Decimal(0);
     } else {
       const quoteRes = await this.deliveriesService.calculateDeliveryQuotes({
-        destinationCountry: dto.shippingAddress?.country || 'TN',
-        destinationState: dto.shippingAddress?.state || 'Tunis',
-        items: dto.items.map((it) => ({ variantId: it.variantId, quantity: it.quantity })),
+        destinationCountry: dto.shippingAddress?.country || "TN",
+        destinationState: dto.shippingAddress?.state || "Tunis",
+        items: dto.items.map((it) => ({
+          variantId: it.variantId,
+          quantity: it.quantity,
+        })),
         subtotalTnd: subtotalAfterDiscount.toNumber(),
         freeShippingCoupon: isFreeShippingCoupon,
       });
 
-      const activeQuotes = quoteRes.quotes.filter((q) => q.available && q.feeTnd !== null);
+      const activeQuotes = quoteRes.quotes.filter(
+        (q) => q.available && q.feeTnd !== null,
+      );
       selectedQuote =
         (dto.deliveryCompanyId
           ? activeQuotes.find((q) => q.companyId === dto.deliveryCompanyId)
@@ -228,12 +266,19 @@ export class OrdersService {
         shippingAmount = new Decimal(selectedQuote.feeTnd);
       } else {
         const shipSettings = await this.prisma.settings.findMany({
-          where: { key: { in: ['shipping.free_threshold', 'shipping.standard_fee'] } },
+          where: {
+            key: { in: ["shipping.free_threshold", "shipping.standard_fee"] },
+          },
         });
-        const shipMap = new Map(shipSettings.map((s) => [s.key, Number(s.value)]));
-        const shippingThreshold = shipMap.get('shipping.free_threshold') ?? 150.0;
-        const standardShipping = shipMap.get('shipping.standard_fee') ?? 7.0;
-        shippingAmount = subtotalAfterDiscount.greaterThanOrEqualTo(shippingThreshold)
+        const shipMap = new Map(
+          shipSettings.map((s) => [s.key, Number(s.value)]),
+        );
+        const shippingThreshold =
+          shipMap.get("shipping.free_threshold") ?? 150.0;
+        const standardShipping = shipMap.get("shipping.standard_fee") ?? 7.0;
+        shippingAmount = subtotalAfterDiscount.greaterThanOrEqualTo(
+          shippingThreshold,
+        )
           ? new Decimal(0)
           : new Decimal(standardShipping);
       }
@@ -245,27 +290,37 @@ export class OrdersService {
     // 5. Generate human-readable reference from System Prefix rules (CMD)
     const reference = await allocateSystemDocumentReference(
       this.prisma,
-      'CMD',
-      '{PREFIX}-{YYYY}{MM}-{SEQ4}',
+      "CMD",
+      "{PREFIX}-{YYYY}{MM}-{SEQ4}",
     );
 
     // 6. Execute atomic creation, stock deduction or Showroom Transfer Request in Prisma transaction
     const createdOrder = await this.prisma.$transaction(async (tx) => {
       const transferRequestsNeeded = new Map<
         string,
-        Array<{ variantId: string; requestedQty: number; productName: string; sku: string }>
+        Array<{
+          variantId: string;
+          requestedQty: number;
+          productName: string;
+          sku: string;
+        }>
       >();
 
       if (isShowroomPickup && pickupShowroom) {
         const targetWhId = pickupShowroom.warehouseId;
         const otherWarehouses = await tx.warehouse.findMany({
           where: { isActive: true, id: { not: targetWhId } },
-          orderBy: [{ isDefault: 'desc' }, { name: 'asc' }],
+          orderBy: [{ isDefault: "desc" }, { name: "asc" }],
         });
 
         for (const item of dto.items) {
           const showroomStock = await tx.stock.findUnique({
-            where: { variantId_warehouseId: { variantId: item.variantId, warehouseId: targetWhId } },
+            where: {
+              variantId_warehouseId: {
+                variantId: item.variantId,
+                warehouseId: targetWhId,
+              },
+            },
           });
           const localQty = Math.max(0, Number(showroomStock?.physicalQty || 0));
 
@@ -274,9 +329,9 @@ export class OrdersService {
               item.variantId,
               targetWhId,
               item.quantity,
-              'ONLINE_SALE',
+              "ONLINE_SALE",
               reference,
-              userId || 'GUEST',
+              userId || "GUEST",
               false,
               tx,
             );
@@ -287,9 +342,9 @@ export class OrdersService {
                 item.variantId,
                 targetWhId,
                 localQty,
-                'ONLINE_SALE',
+                "ONLINE_SALE",
                 reference,
-                userId || 'GUEST',
+                userId || "GUEST",
                 false,
                 tx,
               );
@@ -301,22 +356,25 @@ export class OrdersService {
                 warehouseId: { not: targetWhId },
                 physicalQty: { gt: 0 },
               },
-              orderBy: { physicalQty: 'desc' },
+              orderBy: { physicalQty: "desc" },
             });
 
             const bestDonor =
-              donorStocks.find((s) => s.physicalQty >= missingQty)?.warehouseId ||
+              donorStocks.find((s) => s.physicalQty >= missingQty)
+                ?.warehouseId ||
               donorStocks[0]?.warehouseId ||
               otherWarehouses[0]?.id ||
               warehouse.id;
 
             if (bestDonor && bestDonor !== targetWhId) {
-              const snap = itemsToSnapshot.find((s) => s.variantId === item.variantId);
+              const snap = itemsToSnapshot.find(
+                (s) => s.variantId === item.variantId,
+              );
               const list = transferRequestsNeeded.get(bestDonor) || [];
               list.push({
                 variantId: item.variantId,
                 requestedQty: missingQty,
-                productName: snap?.productName || 'Article',
+                productName: snap?.productName || "Article",
                 sku: snap?.sku || item.variantId,
               });
               transferRequestsNeeded.set(bestDonor, list);
@@ -328,11 +386,19 @@ export class OrdersService {
         for (const item of dto.items) {
           let targetWhId = warehouse.id;
           const defaultStock = await tx.stock.findUnique({
-            where: { variantId_warehouseId: { variantId: item.variantId, warehouseId: warehouse.id } },
+            where: {
+              variantId_warehouseId: {
+                variantId: item.variantId,
+                warehouseId: warehouse.id,
+              },
+            },
           });
           if (!defaultStock || defaultStock.physicalQty < item.quantity) {
             const anyStock = await tx.stock.findFirst({
-              where: { variantId: item.variantId, physicalQty: { gte: item.quantity } },
+              where: {
+                variantId: item.variantId,
+                physicalQty: { gte: item.quantity },
+              },
             });
             if (anyStock) {
               targetWhId = anyStock.warehouseId;
@@ -341,7 +407,10 @@ export class OrdersService {
                 where: { id: item.variantId },
                 include: { product: { select: { dimensionsJson: true } } },
               });
-              const metaQty = Number((variantRec?.product?.dimensionsJson as any)?.stockQuantity ?? 0);
+              const metaQty = Number(
+                (variantRec?.product?.dimensionsJson as any)?.stockQuantity ??
+                  0,
+              );
               if (metaQty >= item.quantity) {
                 await tx.stock.create({
                   data: {
@@ -358,9 +427,9 @@ export class OrdersService {
             item.variantId,
             targetWhId,
             item.quantity,
-            'ONLINE_SALE',
+            "ONLINE_SALE",
             reference,
-            userId || 'GUEST',
+            userId || "GUEST",
             false,
             tx,
           );
@@ -380,9 +449,13 @@ export class OrdersService {
         data: {
           reference,
           customerId,
-          guestEmail: dto.guestInfo?.email ? dto.guestInfo.email.trim().toLowerCase() : null,
+          guestEmail: dto.guestInfo?.email
+            ? dto.guestInfo.email.trim().toLowerCase()
+            : null,
           guestPhone: dto.guestInfo?.phone || null,
-          guestName: dto.guestInfo ? `${dto.guestInfo.firstName} ${dto.guestInfo.lastName}`.trim() : null,
+          guestName: dto.guestInfo
+            ? `${dto.guestInfo.firstName} ${dto.guestInfo.lastName}`.trim()
+            : null,
           guestData: dto.guestInfo?.extraFields || null,
           status: OrderStatus.PENDING,
           channel: dto.channel || OrderChannel.ONLINE,
@@ -391,17 +464,20 @@ export class OrdersService {
           taxAmount,
           shippingAmount,
           totalAmount,
-          currency: 'TND',
+          currency: "TND",
           couponId: appliedCoupon?.id || null,
           couponCode: appliedCoupon?.code || null,
           couponDiscount: appliedCoupon ? discountAmount : null,
           shippingAddressJson: dto.shippingAddress as any,
-          billingAddressJson: (dto.billingAddress || dto.shippingAddress) as any,
+          billingAddressJson: (dto.billingAddress ||
+            dto.shippingAddress) as any,
           deliveryMethodId: isShowroomPickup
-            ? `SHOWROOM_PICKUP:${pickupShowroom?.code || ''}`
-            : selectedQuote?.code || dto.deliveryMethod || 'STANDARD_HOME',
-          fulfillmentType: isShowroomPickup ? 'SHOWROOM_PICKUP' : 'DELIVERY',
-          deliveryCompanyId: isShowroomPickup ? null : selectedQuote?.companyId || null,
+            ? `SHOWROOM_PICKUP:${pickupShowroom?.code || ""}`
+            : selectedQuote?.code || dto.deliveryMethod || "STANDARD_HOME",
+          fulfillmentType: isShowroomPickup ? "SHOWROOM_PICKUP" : "DELIVERY",
+          deliveryCompanyId: isShowroomPickup
+            ? null
+            : selectedQuote?.companyId || null,
           deliveryMethodType: isShowroomPickup
             ? null
             : (selectedQuote?.method as DeliveryCalculationMethod) || null,
@@ -413,7 +489,9 @@ export class OrdersService {
             !isShowroomPickup && selectedQuote?.totalWeightKg !== undefined
               ? new Decimal(selectedQuote.totalWeightKg)
               : null,
-          pickupShowroomId: isShowroomPickup ? pickupShowroom?.id || null : null,
+          pickupShowroomId: isShowroomPickup
+            ? pickupShowroom?.id || null
+            : null,
           notes: dto.notes,
           items: {
             create: itemsToSnapshot.map((it) => ({
@@ -433,58 +511,82 @@ export class OrdersService {
             create: {
               fromStatus: null,
               toStatus: OrderStatus.PENDING,
-              changedBy: userId || 'GUEST',
+              changedBy: userId || "GUEST",
               comment: isShowroomPickup
                 ? `Retrait Showroom (${pickupShowroom?.name})${
                     transferRequestsNeeded.size > 0
-                      ? ' — Demande de transfert interne inter-dépôts créée'
-                      : ' — Stock disponible en showroom'
+                      ? " — Demande de transfert interne inter-dépôts créée"
+                      : " — Stock disponible en showroom"
                   }`
-                : `Commande en livraison${selectedQuote ? ` (${selectedQuote.name})` : ''}`,
+                : `Commande en livraison${selectedQuote ? ` (${selectedQuote.name})` : ""}`,
             },
           },
         },
         include: {
           items: true,
-          deliveryCompany: { select: { id: true, name: true, code: true, defaultMethod: true } },
-          pickupShowroom: { include: { warehouse: { select: { id: true, name: true, code: true } } } },
-          statusHistory: { orderBy: { createdAt: 'desc' } },
+          deliveryCompany: {
+            select: { id: true, name: true, code: true, defaultMethod: true },
+          },
+          pickupShowroom: {
+            include: {
+              warehouse: { select: { id: true, name: true, code: true } },
+            },
+          },
+          statusHistory: { orderBy: { createdAt: "desc" } },
         },
       });
 
       // Create DB Delivery tracking record if using DeliveryCompany
       if (!isShowroomPickup && selectedQuote?.companyId) {
-        const blRef = await allocateSystemDocumentReference(tx, 'BL', '{PREFIX}-{YY}{MM}-{SEQ4}');
+        const blRef = await allocateSystemDocumentReference(
+          tx,
+          "BL",
+          "{PREFIX}-{YY}{MM}-{SEQ4}",
+        );
         await tx.delivery.create({
           data: {
             orderId: newOrder.id,
             companyId: selectedQuote.companyId,
             trackingNumber: blRef,
             status: DeliveryStatus.ASSIGNED,
-            notes: `Calcul ${selectedQuote.method} (${selectedQuote.matchedBracketLabel || 'Standard'})`,
+            notes: `Calcul ${selectedQuote.method} (${selectedQuote.matchedBracketLabel || "Standard"})`,
           },
         });
       }
 
       // Create Pending Internal Transfer Requests & Notifications for Showroom Pickup shortfalls
       const createdTransfers: any[] = [];
-      if (isShowroomPickup && pickupShowroom && transferRequestsNeeded.size > 0) {
+      if (
+        isShowroomPickup &&
+        pickupShowroom &&
+        transferRequestsNeeded.size > 0
+      ) {
         for (const [fromWhId, reqItems] of transferRequestsNeeded.entries()) {
-          const requestRef = await allocateSystemDocumentReference(tx, 'DTR', '{PREFIX}-{YYYY}-{SEQ4}');
-          const trfRef = await allocateSystemDocumentReference(tx, 'TRF', '{PREFIX}-{YYYY}-{SEQ4}');
-          const fromWh = await tx.warehouse.findUnique({ where: { id: fromWhId } });
+          const requestRef = await allocateSystemDocumentReference(
+            tx,
+            "DTR",
+            "{PREFIX}-{YYYY}-{SEQ4}",
+          );
+          const trfRef = await allocateSystemDocumentReference(
+            tx,
+            "TRF",
+            "{PREFIX}-{YYYY}-{SEQ4}",
+          );
+          const fromWh = await tx.warehouse.findUnique({
+            where: { id: fromWhId },
+          });
 
           const transfer = await tx.stockTransfer.create({
             data: {
               reference: trfRef,
               requestRef,
-              requestType: 'SHOWROOM_PICKUP',
+              requestType: "SHOWROOM_PICKUP",
               orderId: newOrder.id,
               showroomId: pickupShowroom.id,
               fromWarehouseId: fromWhId,
               toWarehouseId: pickupShowroom.warehouseId,
               status: StockTransferStatus.PENDING,
-              requestedBy: userId || dto.guestInfo?.email || 'CHECKOUT_CLIENT',
+              requestedBy: userId || dto.guestInfo?.email || "CHECKOUT_CLIENT",
               notes: `Réassort automatique pour commande ${reference} — Retrait showroom ${pickupShowroom.name}`,
               items: {
                 create: reqItems.map((ri) => ({
@@ -507,14 +609,14 @@ export class OrdersService {
               title: `Demande de transfert Showroom (${requestRef})`,
               body: `Commande ${reference} (${pickupShowroom.name}) : transfert requis de ${reqItems
                 .map((x) => `${x.requestedQty}x ${x.productName}`)
-                .join(', ')} depuis ${fromWh?.name || fromWhId} vers ${
+                .join(", ")} depuis ${fromWh?.name || fromWhId} vers ${
                 pickupShowroom.warehouse?.name || pickupShowroom.warehouseId
               }.`,
               link: `/dashboard/transfers/${transfer.id}`,
               metadata: {
-                channel: 'STOCK',
-                severity: 'WARNING',
-                targetRoles: 'ROOT / SUPER_ADMIN / WEBSITE_MANAGER',
+                channel: "STOCK",
+                severity: "WARNING",
+                targetRoles: "ROOT / SUPER_ADMIN / WEBSITE_MANAGER",
                 transferId: transfer.id,
                 orderId: newOrder.id,
                 orderReference: reference,
@@ -543,9 +645,9 @@ export class OrdersService {
         data: {
           order: { connect: { id: newOrder.id } },
           amount: totalAmount,
-          currency: 'TND',
+          currency: "TND",
           method: dto.paymentMethod as any,
-          status: 'PENDING',
+          status: "PENDING",
           idempotencyKey: `PAY-${newOrder.reference}-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
         },
       });
@@ -556,9 +658,42 @@ export class OrdersService {
       };
     });
 
+    void (async () => {
+      try {
+        const [pixSetting, cust] = await Promise.all([
+          this.prisma.settings.findUnique({ where: { key: "sys.marketingPixels" } }),
+          this.prisma.customer.findUnique({
+            where: { id: createdOrder.customerId },
+            select: { email: true, phone: true, firstName: true, lastName: true },
+          }),
+        ]);
+        const pixCfg = pixSetting?.value ? JSON.parse(pixSetting.value) : null;
+        await sendMetaCapiEvent(pixCfg, {
+          eventName: "Purchase",
+          eventId: `purchase_${createdOrder.reference}`,
+          eventSourceUrl: reqCtx?.refererUrl,
+          clientIp: reqCtx?.clientIp,
+          userAgent: reqCtx?.userAgent,
+          email: dto.guestInfo?.email || cust?.email,
+          phone: dto.guestInfo?.phone || cust?.phone || undefined,
+          firstName: dto.guestInfo?.firstName || cust?.firstName || undefined,
+          lastName: dto.guestInfo?.lastName || cust?.lastName || undefined,
+          value: Number(createdOrder.totalAmount),
+          currency: "TND",
+          contentIds: itemsToSnapshot.map((it) => it.productId),
+          orderId: createdOrder.reference,
+        });
+      } catch {
+        // Non-blocking telemetry failure must never break order creation
+      }
+    })();
+
     return {
       ...createdOrder,
-      confirmationToken: generateOrderProofToken(createdOrder.id, createdOrder.reference),
+      confirmationToken: generateOrderProofToken(
+        createdOrder.id,
+        createdOrder.reference,
+      ),
     };
   }
 
@@ -569,7 +704,10 @@ export class OrdersService {
     });
 
     if (!user) {
-      return { data: [], meta: { page: 1, limit: 20, total: 0, totalPages: 0 } };
+      return {
+        data: [],
+        meta: { page: 1, limit: 20, total: 0, totalPages: 0 },
+      };
     }
 
     let customerId = user.customer?.id;
@@ -612,16 +750,16 @@ export class OrdersService {
 
     if (query.search) {
       where.OR = [
-        { reference: { contains: query.search, mode: 'insensitive' } },
-        { guestName: { contains: query.search, mode: 'insensitive' } },
-        { guestEmail: { contains: query.search, mode: 'insensitive' } },
-        { guestPhone: { contains: query.search, mode: 'insensitive' } },
+        { reference: { contains: query.search, mode: "insensitive" } },
+        { guestName: { contains: query.search, mode: "insensitive" } },
+        { guestEmail: { contains: query.search, mode: "insensitive" } },
+        { guestPhone: { contains: query.search, mode: "insensitive" } },
         {
           customer: {
             OR: [
-              { firstName: { contains: query.search, mode: 'insensitive' } },
-              { lastName: { contains: query.search, mode: 'insensitive' } },
-              { email: { contains: query.search, mode: 'insensitive' } },
+              { firstName: { contains: query.search, mode: "insensitive" } },
+              { lastName: { contains: query.search, mode: "insensitive" } },
+              { email: { contains: query.search, mode: "insensitive" } },
             ],
           },
         },
@@ -644,16 +782,31 @@ export class OrdersService {
         where,
         skip,
         take: limit,
-        orderBy: { createdAt: 'desc' },
+        orderBy: { createdAt: "desc" },
         include: {
-          customer: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } },
-          deliveryCompany: { select: { id: true, name: true, code: true, defaultMethod: true } },
+          customer: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              email: true,
+              phone: true,
+            },
+          },
+          deliveryCompany: {
+            select: { id: true, name: true, code: true, defaultMethod: true },
+          },
           pickupShowroom: { select: { id: true, name: true, code: true } },
           stockTransfers: {
-            select: { id: true, reference: true, requestRef: true, status: true },
+            select: {
+              id: true,
+              reference: true,
+              requestRef: true,
+              status: true,
+            },
           },
           items: true,
-          payments: { take: 1, orderBy: { createdAt: 'desc' } },
+          payments: { take: 1, orderBy: { createdAt: "desc" } },
         },
       }),
     ]);
@@ -670,16 +823,16 @@ export class OrdersService {
   }
 
   private maskContactEmail(raw?: string | null): string | null {
-    const val = String(raw || '').trim();
-    const at = val.indexOf('@');
-    if (at <= 1) return val ? '***' : null;
+    const val = String(raw || "").trim();
+    const at = val.indexOf("@");
+    if (at <= 1) return val ? "***" : null;
     return `${val[0]}***${val.slice(at)}`;
   }
 
   private maskContactPhone(raw?: string | null): string | null {
-    const val = String(raw || '').trim();
+    const val = String(raw || "").trim();
     if (!val) return null;
-    return val.length <= 4 ? '***' : `***${val.slice(-4)}`;
+    return val.length <= 4 ? "***" : `***${val.slice(-4)}`;
   }
 
   async findOne(
@@ -691,18 +844,39 @@ export class OrdersService {
         OR: [{ id: idOrReference }, { reference: idOrReference }],
       },
       include: {
-        customer: { select: { id: true, userId: true, firstName: true, lastName: true, email: true, phone: true } },
+        customer: {
+          select: {
+            id: true,
+            userId: true,
+            firstName: true,
+            lastName: true,
+            email: true,
+            phone: true,
+          },
+        },
         items: {
           include: {
-            product: { select: { id: true, name: true, nameAr: true, slug: true } },
+            product: {
+              select: { id: true, name: true, nameAr: true, slug: true },
+            },
             variant: { select: { id: true, sku: true, name: true } },
           },
         },
-        statusHistory: { orderBy: { createdAt: 'desc' } },
+        statusHistory: { orderBy: { createdAt: "desc" } },
         payments: true,
-        delivery: { include: { company: { select: { id: true, name: true, code: true } } } },
-        deliveryCompany: { select: { id: true, name: true, code: true, defaultMethod: true } },
-        pickupShowroom: { include: { warehouse: { select: { id: true, name: true, code: true } } } },
+        delivery: {
+          include: {
+            company: { select: { id: true, name: true, code: true } },
+          },
+        },
+        deliveryCompany: {
+          select: { id: true, name: true, code: true, defaultMethod: true },
+        },
+        pickupShowroom: {
+          include: {
+            warehouse: { select: { id: true, name: true, code: true } },
+          },
+        },
         stockTransfers: {
           include: {
             fromWarehouse: { select: { id: true, name: true, code: true } },
@@ -723,23 +897,27 @@ export class OrdersService {
 
     const user = accessContext.user;
     const roles: string[] = Array.isArray(user?.roles) ? user.roles : [];
-    const isStaff = roles.some((r) => r && r !== 'CLIENT');
+    const isStaff = roles.some((r) => r && r !== "CLIENT");
     if (isStaff) {
       return order;
     }
 
-    const userEmail = String(user?.email || '').trim().toLowerCase();
+    const userEmail = String(user?.email || "")
+      .trim()
+      .toLowerCase();
     const isOwner = Boolean(
       user &&
-        ((order.customer?.userId && order.customer.userId === user.id) ||
-          (userEmail && order.customer?.email?.toLowerCase() === userEmail) ||
-          (userEmail && order.guestEmail?.toLowerCase() === userEmail)),
+      ((order.customer?.userId && order.customer.userId === user.id) ||
+        (userEmail && order.customer?.email?.toLowerCase() === userEmail) ||
+        (userEmail && order.guestEmail?.toLowerCase() === userEmail)),
     );
     if (isOwner) {
       return order;
     }
 
-    if (verifyOrderProofToken(order.id, order.reference, accessContext.proofToken)) {
+    if (
+      verifyOrderProofToken(order.id, order.reference, accessContext.proofToken)
+    ) {
       return {
         id: order.id,
         reference: order.reference,
@@ -756,11 +934,20 @@ export class OrdersService {
         couponCode: order.couponCode,
         createdAt: order.createdAt,
         guestName: order.guestName,
-        guestEmail: this.maskContactEmail(order.guestEmail || order.customer?.email),
-        guestPhone: this.maskContactPhone(order.guestPhone || order.customer?.phone),
+        guestEmail: this.maskContactEmail(
+          order.guestEmail || order.customer?.email,
+        ),
+        guestPhone: this.maskContactPhone(
+          order.guestPhone || order.customer?.phone,
+        ),
         deliveryCompany: order.deliveryCompany,
         pickupShowroom: order.pickupShowroom
-          ? { id: order.pickupShowroom.id, name: order.pickupShowroom.name, code: order.pickupShowroom.code, address: order.pickupShowroom.address }
+          ? {
+              id: order.pickupShowroom.id,
+              name: order.pickupShowroom.name,
+              code: order.pickupShowroom.code,
+              address: order.pickupShowroom.address,
+            }
           : null,
         items: order.items,
         statusHistory: order.statusHistory.map((h) => ({
@@ -781,19 +968,28 @@ export class OrdersService {
     }
 
     if (!user) {
-      throw new UnauthorizedException('Authentification ou jeton de confirmation requis pour consulter cette commande.');
+      throw new UnauthorizedException(
+        "Authentification ou jeton de confirmation requis pour consulter cette commande.",
+      );
     }
-    throw new ForbiddenException('Vous n’êtes pas autorisé à consulter cette commande.');
+    throw new ForbiddenException(
+      "Vous n’êtes pas autorisé à consulter cette commande.",
+    );
   }
 
-  async updateStatus(id: string, newStatus: OrderStatus, changedBy: string, comment?: string) {
+  async updateStatus(
+    id: string,
+    newStatus: OrderStatus,
+    changedBy: string,
+    comment?: string,
+  ) {
     const order = await this.prisma.order.findUnique({
       where: { id },
       include: { items: true },
     });
 
     if (!order) {
-      throw new NotFoundException('Commande introuvable.');
+      throw new NotFoundException("Commande introuvable.");
     }
 
     const oldStatus = order.status;
@@ -803,11 +999,18 @@ export class OrdersService {
 
     // State machine check
     if (oldStatus === OrderStatus.CANCELLED) {
-      throw new BadRequestException('Une commande déjà annulée ne peut pas être modifiée.');
+      throw new BadRequestException(
+        "Une commande déjà annulée ne peut pas être modifiée.",
+      );
     }
 
-    if (oldStatus === OrderStatus.DELIVERED && newStatus !== OrderStatus.REFUNDED) {
-      throw new BadRequestException('Une commande livrée ne peut plus changer de statut hormis pour remboursement.');
+    if (
+      oldStatus === OrderStatus.DELIVERED &&
+      newStatus !== OrderStatus.REFUNDED
+    ) {
+      throw new BadRequestException(
+        "Une commande livrée ne peut plus changer de statut hormis pour remboursement.",
+      );
     }
 
     const updateData: any = {
@@ -827,7 +1030,9 @@ export class OrdersService {
     return this.prisma.$transaction(async (tx) => {
       // If cancelled, restore physical stock to default warehouse
       if (newStatus === OrderStatus.CANCELLED) {
-        const defaultWh = await tx.warehouse.findFirst({ where: { isDefault: true } });
+        const defaultWh = await tx.warehouse.findFirst({
+          where: { isDefault: true },
+        });
         if (defaultWh) {
           for (const item of order.items) {
             if (item.variantId) {
@@ -870,7 +1075,7 @@ export class OrdersService {
         where: { id: order.id },
         data: updateData,
         include: {
-          statusHistory: { orderBy: { createdAt: 'desc' } },
+          statusHistory: { orderBy: { createdAt: "desc" } },
           items: true,
           customer: true,
         },
@@ -879,30 +1084,34 @@ export class OrdersService {
       if (updated.customer?.userId) {
         const notifType =
           newStatus === OrderStatus.CANCELLED
-            ? 'ORDER_CANCELLED'
+            ? "ORDER_CANCELLED"
             : newStatus === OrderStatus.DELIVERED
-            ? 'ORDER_DELIVERED'
-            : newStatus === OrderStatus.SHIPPED || newStatus === OrderStatus.OUT_FOR_DELIVERY
-            ? 'ORDER_SHIPPED'
-            : 'ORDER_CONFIRMED';
+              ? "ORDER_DELIVERED"
+              : newStatus === OrderStatus.SHIPPED ||
+                  newStatus === OrderStatus.OUT_FOR_DELIVERY
+                ? "ORDER_SHIPPED"
+                : "ORDER_CONFIRMED";
 
-        await tx.notification.create({
-          data: {
-            userId: updated.customer.userId,
-            type: notifType as any,
-            title: `Commande ${updated.reference} : statut mis à jour`,
-            body: `Votre commande est passée de ${oldStatus} à ${newStatus}.${comment ? ` Note : ${comment}` : ''}`,
-            link: `/order-confirmation/${updated.reference}`,
-            metadata: {
-              channel: 'ORDER',
-              severity: newStatus === OrderStatus.CANCELLED ? 'WARNING' : 'INFO',
-              targetRoles: 'CLIENT',
-              orderReference: updated.reference,
-              oldStatus,
-              newStatus,
-            } as any,
-          },
-        }).catch(() => null);
+        await tx.notification
+          .create({
+            data: {
+              userId: updated.customer.userId,
+              type: notifType as any,
+              title: `Commande ${updated.reference} : statut mis à jour`,
+              body: `Votre commande est passée de ${oldStatus} à ${newStatus}.${comment ? ` Note : ${comment}` : ""}`,
+              link: `/order-confirmation/${updated.reference}`,
+              metadata: {
+                channel: "ORDER",
+                severity:
+                  newStatus === OrderStatus.CANCELLED ? "WARNING" : "INFO",
+                targetRoles: "CLIENT",
+                orderReference: updated.reference,
+                oldStatus,
+                newStatus,
+              } as any,
+            },
+          })
+          .catch(() => null);
       }
 
       return updated;
@@ -910,16 +1119,22 @@ export class OrdersService {
   }
 
   async trackGuestOrder(reference?: string, emailOrPhone?: string) {
-    const cleanRef = String(reference || '').trim().toUpperCase();
-    const cleanContact = String(emailOrPhone || '').trim().toLowerCase();
+    const cleanRef = String(reference || "")
+      .trim()
+      .toUpperCase();
+    const cleanContact = String(emailOrPhone || "")
+      .trim()
+      .toLowerCase();
     if (!cleanRef || cleanContact.length < 4) {
-      throw new BadRequestException('Référence de commande et contact (e-mail ou téléphone d’au moins 4 caractères) requis.');
+      throw new BadRequestException(
+        "Référence de commande et contact (e-mail ou téléphone d’au moins 4 caractères) requis.",
+      );
     }
 
-    const digits = cleanContact.replace(/\D+/g, '');
+    const digits = cleanContact.replace(/\D+/g, "");
     const contactFilters: any[] = [
-      { guestEmail: { equals: cleanContact, mode: 'insensitive' } },
-      { customer: { email: { equals: cleanContact, mode: 'insensitive' } } },
+      { guestEmail: { equals: cleanContact, mode: "insensitive" } },
+      { customer: { email: { equals: cleanContact, mode: "insensitive" } } },
     ];
     if (digits.length >= 6) {
       contactFilters.push(
@@ -936,17 +1151,25 @@ export class OrdersService {
       },
       include: {
         items: true,
-        statusHistory: { orderBy: { createdAt: 'desc' } },
+        statusHistory: { orderBy: { createdAt: "desc" } },
         payments: {
-          select: { id: true, amount: true, currency: true, method: true, status: true },
+          select: {
+            id: true,
+            amount: true,
+            currency: true,
+            method: true,
+            status: true,
+          },
         },
         deliveryCompany: { select: { id: true, name: true, code: true } },
-        pickupShowroom: { select: { id: true, name: true, code: true, address: true } },
+        pickupShowroom: {
+          select: { id: true, name: true, code: true, address: true },
+        },
       },
     });
 
     if (!order) {
-      throw new NotFoundException('Aucune commande correspondante trouvée.');
+      throw new NotFoundException("Aucune commande correspondante trouvée.");
     }
 
     return {
@@ -959,21 +1182,25 @@ export class OrdersService {
 
   async bulkAction(
     ids: string[],
-    action: 'STATUS' | 'DELETE',
+    action: "STATUS" | "DELETE",
     status?: OrderStatus,
-    changedBy = 'admin',
+    changedBy = "admin",
     comment?: string,
   ) {
     const uniqueIds = Array.from(new Set((ids || []).filter(Boolean)));
     if (uniqueIds.length === 0) {
       return { updated: 0, skipped: 0, errors: [] as string[] };
     }
-    if (action === 'DELETE') {
+    if (action === "DELETE") {
       const res = await this.prisma.order.updateMany({
         where: { id: { in: uniqueIds } },
         data: { isDeleted: true },
       });
-      return { updated: res.count, skipped: uniqueIds.length - res.count, errors: [] as string[] };
+      return {
+        updated: res.count,
+        skipped: uniqueIds.length - res.count,
+        errors: [] as string[],
+      };
     }
     let updated = 0;
     let skipped = 0;

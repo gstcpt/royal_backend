@@ -33,7 +33,11 @@ export class OrdersController {
   @ApiResponse({ status: 201, description: 'Commande validée avec snapshot immuable et référence' })
   createOrder(@Body() dto: CreateOrderDto, @Req() req: any) {
     const userId = req.user?.id;
-    return this.ordersService.create(dto, userId);
+    return this.ordersService.create(dto, userId, {
+      clientIp: String(req?.headers?.['cf-connecting-ip'] || req?.headers?.['x-real-ip'] || req?.ip || ''),
+      userAgent: String(req?.headers?.['user-agent'] || ''),
+      refererUrl: String(req?.headers?.referer || req?.headers?.origin || ''),
+    });
   }
 
   @Public()

@@ -223,7 +223,14 @@ export class StorefrontCmsController {
   @ApiOperation({ summary: 'Enregistrer un événement réel de navigation ou conversion Storefront (TrafficEvent)' })
   trackTelemetry(@Body() dto: TrackTelemetryDto, @Req() req?: any) {
     const ua = String(req?.headers?.['user-agent'] || '');
-    return this.service.recordTelemetryEvent(dto, ua);
+    const clientIp = String(
+      req?.headers?.['cf-connecting-ip'] ||
+        req?.headers?.['x-real-ip'] ||
+        req?.ip ||
+        '',
+    );
+    const refererUrl = String(req?.headers?.referer || req?.headers?.origin || '');
+    return this.service.recordTelemetryEvent(dto, ua, { clientIp, refererUrl });
   }
 
   @Get('dashboard-kpis')
@@ -1045,8 +1052,20 @@ export class StorefrontCmsController {
   @Get('public-marketing-pixels')
   @ApiOperation({ summary: 'Configuration publique des Pixels Marketing et méta-données SEO' })
   async getPublicMarketingPixels() {
-    const res = await this.service.getSysConfig('marketingPixels');
-    return res?.value || {};
+    return this.service.getPublicMarketingPixels();
+  }
+
+  @Post('marketing-pixels/capi-test')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
+  @Permissions('settings:update')
+  @ApiOperation({ summary: 'Tester l’envoi serveur Meta Conversions API (CAPI)' })
+  testMetaCapi(@Body() body: Record<string, any>, @Req() req?: any) {
+    return this.service.testMetaCapi(body?.config || body, {
+      clientIp: String(req?.headers?.['cf-connecting-ip'] || req?.ip || ''),
+      userAgent: String(req?.headers?.['user-agent'] || ''),
+      refererUrl: String(req?.headers?.referer || ''),
+    });
   }
 
   @Post('stock-lifecycle/apply')

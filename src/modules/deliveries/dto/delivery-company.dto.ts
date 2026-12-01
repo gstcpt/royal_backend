@@ -1,6 +1,6 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { DeliveryCalculationMethod } from '@prisma/client';
-import { Type } from 'class-transformer';
+import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
+import { DeliveryCalculationMethod } from "@prisma/client";
+import { Type } from "class-transformer";
 import {
   IsArray,
   IsBoolean,
@@ -10,7 +10,7 @@ import {
   IsString,
   Min,
   ValidateNested,
-} from 'class-validator';
+} from "class-validator";
 
 export class PricingBracketDto {
   @ApiProperty({ example: 0 })
@@ -29,7 +29,7 @@ export class PricingBracketDto {
   @Min(0)
   price: number;
 
-  @ApiPropertyOptional({ example: 'Moins de 10 kg' })
+  @ApiPropertyOptional({ example: "Moins de 10 kg" })
   @IsOptional()
   @IsString()
   label?: string;
@@ -60,21 +60,21 @@ export class DeliveryMethodRuleInputDto {
 }
 
 export class UpsertDeliveryCompanyDto {
-  @ApiProperty({ example: 'Royal Express Logistique' })
+  @ApiProperty({ example: "Royal Express Logistique" })
   @IsString()
   name: string;
 
-  @ApiPropertyOptional({ example: 'ROYAL-EXPRESS' })
+  @ApiPropertyOptional({ example: "ROYAL-EXPRESS" })
   @IsOptional()
   @IsString()
   code?: string;
 
-  @ApiPropertyOptional({ example: '+216 48 091 914' })
+  @ApiPropertyOptional({ example: "+216 48 091 914" })
   @IsOptional()
   @IsString()
   phone?: string;
 
-  @ApiPropertyOptional({ example: 'contact@royal.com.tn' })
+  @ApiPropertyOptional({ example: "contact@royalelectro.tn" })
   @IsOptional()
   @IsString()
   email?: string;
@@ -84,30 +84,34 @@ export class UpsertDeliveryCompanyDto {
   @IsString()
   logoUrl?: string;
 
-  @ApiPropertyOptional({ default: 'TN' })
+  @ApiPropertyOptional({ default: "TN" })
   @IsOptional()
   @IsString()
-  originCountry?: string = 'TN';
+  originCountry?: string = "TN";
 
-  @ApiPropertyOptional({ default: 'Tunis' })
+  @ApiPropertyOptional({ default: "Tunis" })
   @IsOptional()
   @IsString()
-  originState?: string = 'Tunis';
+  originState?: string = "Tunis";
 
   @ApiPropertyOptional()
   @IsOptional()
   @IsString()
   originCity?: string;
 
-  @ApiPropertyOptional({ default: '24h - 48h' })
+  @ApiPropertyOptional({ default: "24h - 48h" })
   @IsOptional()
   @IsString()
-  estimatedDays?: string = '24h - 48h';
+  estimatedDays?: string = "24h - 48h";
 
-  @ApiPropertyOptional({ enum: DeliveryCalculationMethod, default: DeliveryCalculationMethod.DISTANCE })
+  @ApiPropertyOptional({
+    enum: DeliveryCalculationMethod,
+    default: DeliveryCalculationMethod.DISTANCE,
+  })
   @IsOptional()
   @IsEnum(DeliveryCalculationMethod)
-  defaultMethod?: DeliveryCalculationMethod = DeliveryCalculationMethod.DISTANCE;
+  defaultMethod?: DeliveryCalculationMethod =
+    DeliveryCalculationMethod.DISTANCE;
 
   @ApiPropertyOptional({ default: 7 })
   @IsOptional()
@@ -140,12 +144,12 @@ export class QuoteItemDto {
 }
 
 export class CalculateDeliveryQuoteDto {
-  @ApiPropertyOptional({ default: 'TN' })
+  @ApiPropertyOptional({ default: "TN" })
   @IsOptional()
   @IsString()
-  destinationCountry?: string = 'TN';
+  destinationCountry?: string = "TN";
 
-  @ApiProperty({ example: 'Mahdia' })
+  @ApiProperty({ example: "Mahdia" })
   @IsString()
   destinationState: string;
 
@@ -156,24 +160,32 @@ export class CalculateDeliveryQuoteDto {
   @Type(() => QuoteItemDto)
   items?: QuoteItemDto[];
 
-  @ApiPropertyOptional({ description: 'Poids total explicite (kg) pour simulation' })
+  @ApiPropertyOptional({
+    description: "Poids total explicite (kg) pour simulation",
+  })
   @IsOptional()
   @IsNumber()
   @Min(0)
   totalWeightKg?: number;
 
-  @ApiPropertyOptional({ description: 'Sous-total commande pour vérifier éventuel seuil de gratuité' })
+  @ApiPropertyOptional({
+    description: "Sous-total commande pour vérifier éventuel seuil de gratuité",
+  })
   @IsOptional()
   @IsNumber()
   @Min(0)
   subtotalTnd?: number;
 
-  @ApiPropertyOptional({ description: 'Inclure les sociétés inactives (test back-office ROOT)' })
+  @ApiPropertyOptional({
+    description: "Inclure les sociétés inactives (test back-office ROOT)",
+  })
   @IsOptional()
   @IsBoolean()
   includeInactive?: boolean = false;
 
-  @ApiPropertyOptional({ description: 'Coupon livraison offerte appliqué au panier (FREE_SHIPPING)' })
+  @ApiPropertyOptional({
+    description: "Coupon livraison offerte appliqué au panier (FREE_SHIPPING)",
+  })
   @IsOptional()
   @IsBoolean()
   freeShippingCoupon?: boolean = false;

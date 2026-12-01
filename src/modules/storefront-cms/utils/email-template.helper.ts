@@ -1,21 +1,25 @@
-import * as fs from 'fs';
-import * as path from 'path';
-import { PrismaService } from '../../../database/prisma.service';
-import { sendSmtpMailWithAttachments, SmtpAttachment } from './pdf-smtp.helper';
+import * as fs from "fs";
+import * as path from "path";
+import { PrismaService } from "../../../database/prisma.service";
+import { sendSmtpMailWithAttachments, SmtpAttachment } from "./pdf-smtp.helper";
 
-export type EmailLocale = 'FR' | 'AR';
-export type EmailRenderMode = 'email' | 'preview';
+export type EmailLocale = "FR" | "AR";
+export type EmailRenderMode = "email" | "preview";
 
-export const ROYAL_EMAIL_LOGO_CID = 'royal-brand-logo@royal.com.tn';
+export const ROYAL_EMAIL_LOGO_CID = "royal-brand-logo@royalelectro.tn";
 
-let cachedFallbackLogo: { buffer: Buffer; mimeType: string; filename: string } | null = null;
+let cachedFallbackLogo: {
+  buffer: Buffer;
+  mimeType: string;
+  filename: string;
+} | null = null;
 
 function guessImageMime(filenameOrExt: string): string {
-  const lower = String(filenameOrExt || '').toLowerCase();
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.gif')) return 'image/gif';
-  return 'image/jpeg';
+  const lower = String(filenameOrExt || "").toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  return "image/jpeg";
 }
 
 function readLocalFileCandidate(candidates: string[]): Buffer | null {
@@ -36,16 +40,21 @@ export function resolveBrandLogoAsset(logoUrl?: string): {
   mimeType: string;
   filename: string;
 } | null {
-  const raw = String(logoUrl || '').trim();
+  const raw = String(logoUrl || "").trim();
 
   // 1. Direct base64 raster data URI
-  const dataMatch = raw.match(/^data:(image\/(?:png|jpe?g|webp|gif));base64,(.+)$/i);
+  const dataMatch = raw.match(
+    /^data:(image\/(?:png|jpe?g|webp|gif));base64,(.+)$/i,
+  );
   if (dataMatch) {
     try {
-      const mimeType = dataMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataMatch[1].toLowerCase();
-      const ext = mimeType.split('/')[1].replace('jpeg', 'jpg');
+      const mimeType =
+        dataMatch[1].toLowerCase() === "image/jpg"
+          ? "image/jpeg"
+          : dataMatch[1].toLowerCase();
+      const ext = mimeType.split("/")[1].replace("jpeg", "jpg");
       return {
-        buffer: Buffer.from(dataMatch[2], 'base64'),
+        buffer: Buffer.from(dataMatch[2], "base64"),
         mimeType,
         filename: `royal-logo.${ext}`,
       };
@@ -55,28 +64,44 @@ export function resolveBrandLogoAsset(logoUrl?: string): {
   }
 
   // 2. Uploaded branding asset via /api/v1/storefront-cms/media/<filename> or /uploads/<filename>
-  const mediaMatch = raw.match(/(?:\/storefront-cms\/media|\/uploads)\/([^/?#]+)/i);
-  if (mediaMatch && !raw.toLowerCase().endsWith('.svg')) {
+  const mediaMatch = raw.match(
+    /(?:\/storefront-cms\/media|\/uploads)\/([^/?#]+)/i,
+  );
+  if (mediaMatch && !raw.toLowerCase().endsWith(".svg")) {
     const cleanName = path.basename(decodeURIComponent(mediaMatch[1]));
-    const uploadBase = process.env.STORAGE_LOCAL_PATH || './uploads';
+    const uploadBase = process.env.STORAGE_LOCAL_PATH || "./uploads";
     const buf = readLocalFileCandidate([
       path.resolve(uploadBase, cleanName),
-      path.resolve(process.cwd(), 'uploads', cleanName),
-      path.resolve(process.cwd(), 'apps', 'backend', 'uploads', cleanName),
-      path.resolve(process.cwd(), 'apps', 'frontend', 'public', 'uploads', cleanName),
+      path.resolve(process.cwd(), "uploads", cleanName),
+      path.resolve(process.cwd(), "apps", "backend", "uploads", cleanName),
+      path.resolve(
+        process.cwd(),
+        "apps",
+        "frontend",
+        "public",
+        "uploads",
+        cleanName,
+      ),
     ]);
     if (buf) {
-      return { buffer: buf, mimeType: guessImageMime(cleanName), filename: cleanName };
+      return {
+        buffer: buf,
+        mimeType: guessImageMime(cleanName),
+        filename: cleanName,
+      };
     }
   }
 
   // 3. Explicit /images/<name> raster file in frontend public/images (non-SVG for Gmail/Outlook compatibility)
-  if (raw.includes('/images/') && !raw.toLowerCase().endsWith('.svg')) {
-    const imgRel = raw.replace(/^https?:\/\/[^/]+/i, '').split(/[?#]/)[0].replace(/^\/+/, '');
+  if (raw.includes("/images/") && !raw.toLowerCase().endsWith(".svg")) {
+    const imgRel = raw
+      .replace(/^https?:\/\/[^/]+/i, "")
+      .split(/[?#]/)[0]
+      .replace(/^\/+/, "");
     const buf = readLocalFileCandidate([
-      path.resolve(process.cwd(), 'apps', 'frontend', 'public', imgRel),
-      path.resolve(process.cwd(), '..', 'frontend', 'public', imgRel),
-      path.resolve('/app', 'apps', 'frontend', 'public', imgRel),
+      path.resolve(process.cwd(), "apps", "frontend", "public", imgRel),
+      path.resolve(process.cwd(), "..", "frontend", "public", imgRel),
+      path.resolve("/app", "apps", "frontend", "public", imgRel),
     ]);
     if (buf) {
       const fname = path.basename(imgRel);
@@ -87,24 +112,50 @@ export function resolveBrandLogoAsset(logoUrl?: string): {
   // 4. Built-in guaranteed Royal raster logo bundled in apps/backend/src/assets (and dist/assets)
   if (!cachedFallbackLogo) {
     const fallbackBuf = readLocalFileCandidate([
-      path.resolve(__dirname, '..', '..', '..', 'assets', 'royal-logo.jpg'),
-      path.resolve(process.cwd(), 'dist', 'assets', 'royal-logo.jpg'),
-      path.resolve(process.cwd(), 'src', 'assets', 'royal-logo.jpg'),
-      path.resolve(process.cwd(), 'apps', 'backend', 'src', 'assets', 'royal-logo.jpg'),
-      path.resolve(process.cwd(), 'apps', 'frontend', 'public', 'images', 'royal-logo.jpg'),
-      path.resolve(process.cwd(), '..', 'frontend', 'public', 'images', 'royal-logo.jpg'),
+      path.resolve(__dirname, "..", "..", "..", "assets", "royal-logo.jpg"),
+      path.resolve(process.cwd(), "dist", "assets", "royal-logo.jpg"),
+      path.resolve(process.cwd(), "src", "assets", "royal-logo.jpg"),
+      path.resolve(
+        process.cwd(),
+        "apps",
+        "backend",
+        "src",
+        "assets",
+        "royal-logo.jpg",
+      ),
+      path.resolve(
+        process.cwd(),
+        "apps",
+        "frontend",
+        "public",
+        "images",
+        "royal-logo.jpg",
+      ),
+      path.resolve(
+        process.cwd(),
+        "..",
+        "frontend",
+        "public",
+        "images",
+        "royal-logo.jpg",
+      ),
     ]);
     if (fallbackBuf) {
-      cachedFallbackLogo = { buffer: fallbackBuf, mimeType: 'image/jpeg', filename: 'royal-logo.jpg' };
+      cachedFallbackLogo = {
+        buffer: fallbackBuf,
+        mimeType: "image/jpeg",
+        filename: "royal-logo.jpg",
+      };
     }
   }
   return cachedFallbackLogo;
 }
 
 function isNonPublicOrDefaultLogoUrl(url: string): boolean {
-  const clean = String(url || '').trim();
+  const clean = String(url || "").trim();
   if (!clean) return true;
-  if (!clean.startsWith('http://') && !clean.startsWith('https://')) return true;
+  if (!clean.startsWith("http://") && !clean.startsWith("https://"))
+    return true;
   return /:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|backend|frontend|(?:www\.)?royal\.com\.tn)(?::\d+)?(?:\/|$)/i.test(
     clean,
   );
@@ -131,14 +182,14 @@ export interface EmailIdentityInfo {
   smtpCfg: Record<string, any>;
 }
 
-const DEFAULT_WEBSITE_URL = 'https://royal.com.tn';
+const DEFAULT_WEBSITE_URL = "https://royalelectro.tn";
 
 export const DEFAULT_LUXURY_EMAIL_TEMPLATES: LuxuryEmailTemplateSeed[] = [
   {
-    key: 'auth:welcome',
-    name: 'Bienvenue Nouveau Client',
-    subject: 'Bienvenue chez {{appName}}, {{firstName}} !',
-    subjectAr: 'مرحباً بك في {{appName}}، {{firstName}}!',
+    key: "auth:welcome",
+    name: "Bienvenue Nouveau Client",
+    subject: "Bienvenue chez {{appName}}, {{firstName}} !",
+    subjectAr: "مرحباً بك في {{appName}}، {{firstName}}!",
     bodyHtml: `
       <p style="margin:0 0 12px;font-size:15px;color:#1D232E;">Bonjour <strong>{{firstName}} {{lastName}}</strong>,</p>
       <p style="margin:0 0 16px;font-size:14px;line-height:1.7;color:#475569;">
@@ -165,13 +216,19 @@ export const DEFAULT_LUXURY_EMAIL_TEMPLATES: LuxuryEmailTemplateSeed[] = [
         <a href="{{storeUrl}}" style="display:inline-block;background:#C59B27;color:#FFFFFF;text-decoration:none;padding:12px 26px;border-radius:999px;font-size:13px;font-weight:700;">تصفح المتجر الآن</a>
       </div>
     `.trim(),
-    variables: ['{{appName}}', '{{firstName}}', '{{lastName}}', '{{email}}', '{{storeUrl}}'],
+    variables: [
+      "{{appName}}",
+      "{{firstName}}",
+      "{{lastName}}",
+      "{{email}}",
+      "{{storeUrl}}",
+    ],
   },
   {
-    key: 'auth:verify_email',
-    name: 'Confirmation d’Adresse Email (OTP)',
-    subject: '{{appName}} — Votre code de vérification : {{otpCode}}',
-    subjectAr: '{{appName}} — رمز التحقق الخاص بك : {{otpCode}}',
+    key: "auth:verify_email",
+    name: "Confirmation d’Adresse Email (OTP)",
+    subject: "{{appName}} — Votre code de vérification : {{otpCode}}",
+    subjectAr: "{{appName}} — رمز التحقق الخاص بك : {{otpCode}}",
     bodyHtml: `
       <p style="margin:0 0 12px;font-size:15px;color:#1D232E;">Bonjour <strong>{{firstName}}</strong>,</p>
       <p style="margin:0 0 16px;font-size:14px;line-height:1.7;color:#475569;">
@@ -198,13 +255,19 @@ export const DEFAULT_LUXURY_EMAIL_TEMPLATES: LuxuryEmailTemplateSeed[] = [
         إذا لم تطلب هذا الرمز، يمكنك تجاهل هذه الرسالة بأمان.
       </p>
     `.trim(),
-    variables: ['{{appName}}', '{{firstName}}', '{{otpCode}}', '{{verifyLink}}', '{{expireTime}}'],
+    variables: [
+      "{{appName}}",
+      "{{firstName}}",
+      "{{otpCode}}",
+      "{{verifyLink}}",
+      "{{expireTime}}",
+    ],
   },
   {
-    key: 'auth:forgot_password',
-    name: 'Mot de Passe Oublié / Réinitialisation',
-    subject: 'Réinitialisation de votre mot de passe — {{appName}}',
-    subjectAr: 'إعادة تعيين كلمة المرور — {{appName}}',
+    key: "auth:forgot_password",
+    name: "Mot de Passe Oublié / Réinitialisation",
+    subject: "Réinitialisation de votre mot de passe — {{appName}}",
+    subjectAr: "إعادة تعيين كلمة المرور — {{appName}}",
     bodyHtml: `
       <p style="margin:0 0 12px;font-size:15px;color:#1D232E;">Bonjour <strong>{{firstName}}</strong>,</p>
       <p style="margin:0 0 16px;font-size:14px;line-height:1.7;color:#475569;">
@@ -233,13 +296,20 @@ export const DEFAULT_LUXURY_EMAIL_TEMPLATES: LuxuryEmailTemplateSeed[] = [
         <a href="{{resetLink}}" style="display:inline-block;background:#1D232E;color:#FFFFFF;text-decoration:none;padding:12px 24px;border-radius:999px;font-size:13px;font-weight:700;">تسجيل الدخول إلى الحساب</a>
       </div>
     `.trim(),
-    variables: ['{{appName}}', '{{firstName}}', '{{email}}', '{{resetLink}}', '{{expireTime}}', '{{companyPhone}}'],
+    variables: [
+      "{{appName}}",
+      "{{firstName}}",
+      "{{email}}",
+      "{{resetLink}}",
+      "{{expireTime}}",
+      "{{companyPhone}}",
+    ],
   },
   {
-    key: 'auth:password_reset_admin',
-    name: 'Nouveau Mot de Passe Temporaire (Admin)',
-    subject: '{{appName}} — Nouveau mot de passe temporaire',
-    subjectAr: '{{appName}} — كلمة المرور المؤقتة الجديدة',
+    key: "auth:password_reset_admin",
+    name: "Nouveau Mot de Passe Temporaire (Admin)",
+    subject: "{{appName}} — Nouveau mot de passe temporaire",
+    subjectAr: "{{appName}} — كلمة المرور المؤقتة الجديدة",
     bodyHtml: `
       <p style="margin:0 0 12px;font-size:15px;color:#1D232E;">Bonjour <strong>{{firstName}} {{lastName}}</strong>,</p>
       <p style="margin:0 0 16px;font-size:14px;line-height:1.7;color:#475569;">
@@ -272,13 +342,20 @@ export const DEFAULT_LUXURY_EMAIL_TEMPLATES: LuxuryEmailTemplateSeed[] = [
         <a href="{{loginUrl}}" style="display:inline-block;background:#C59B27;color:#FFFFFF;text-decoration:none;padding:11px 24px;border-radius:999px;font-size:13px;font-weight:700;">تسجيل الدخول</a>
       </div>
     `.trim(),
-    variables: ['{{appName}}', '{{firstName}}', '{{lastName}}', '{{email}}', '{{generatedPassword}}', '{{loginUrl}}'],
+    variables: [
+      "{{appName}}",
+      "{{firstName}}",
+      "{{lastName}}",
+      "{{email}}",
+      "{{generatedPassword}}",
+      "{{loginUrl}}",
+    ],
   },
   {
-    key: 'campaign:promo_general',
-    name: 'Campagne Promotion & Vente Privée',
-    subject: 'Offres Exclusives {{appName}} : Jusqu’à -{{discountPercent}}% !',
-    subjectAr: 'عروض حصرية من {{appName}} : خصم يصل إلى {{discountPercent}}%!',
+    key: "campaign:promo_general",
+    name: "Campagne Promotion & Vente Privée",
+    subject: "Offres Exclusives {{appName}} : Jusqu’à -{{discountPercent}}% !",
+    subjectAr: "عروض حصرية من {{appName}} : خصم يصل إلى {{discountPercent}}%!",
     bodyHtml: `
       <div style="margin:0 0 14px;display:inline-block;padding:5px 12px;border-radius:999px;background:#FBF6E8;border:1px solid #E6D6A6;color:#9A7414;font-size:11px;font-weight:800;letter-spacing:1px;text-transform:uppercase;">Sélection Privilège</div>
       <p style="margin:0 0 12px;font-size:15px;color:#1D232E;">Bonjour <strong>{{firstName}}</strong>,</p>
@@ -303,13 +380,20 @@ export const DEFAULT_LUXURY_EMAIL_TEMPLATES: LuxuryEmailTemplateSeed[] = [
         <a href="{{campaignUrl}}" style="display:inline-block;background:#C59B27;color:#FFFFFF;text-decoration:none;padding:13px 28px;border-radius:999px;font-size:13px;font-weight:800;">اكتشف العروض الآن</a>
       </div>
     `.trim(),
-    variables: ['{{appName}}', '{{firstName}}', '{{messageBody}}', '{{discountPercent}}', '{{promoCode}}', '{{campaignUrl}}'],
+    variables: [
+      "{{appName}}",
+      "{{firstName}}",
+      "{{messageBody}}",
+      "{{discountPercent}}",
+      "{{promoCode}}",
+      "{{campaignUrl}}",
+    ],
   },
   {
-    key: 'campaign:vip_launch',
-    name: 'Nouvelle Collection & Invitation VIP',
-    subject: 'Nouvelle Collection {{appName}} — Avant-Première VIP',
-    subjectAr: 'تشكيلة {{appName}} الجديدة — دعوة خاصة لكبار الشخصيات',
+    key: "campaign:vip_launch",
+    name: "Nouvelle Collection & Invitation VIP",
+    subject: "Nouvelle Collection {{appName}} — Avant-Première VIP",
+    subjectAr: "تشكيلة {{appName}} الجديدة — دعوة خاصة لكبار الشخصيات",
     bodyHtml: `
       <div style="margin:0 0 14px;display:inline-block;padding:5px 12px;border-radius:999px;background:#FBF6E8;border:1px solid #E6D6A6;color:#9A7414;font-size:11px;font-weight:800;letter-spacing:1px;text-transform:uppercase;">Avant-Première VIP</div>
       <p style="margin:0 0 12px;font-size:15px;color:#1D232E;">Bonjour <strong>{{firstName}}</strong>,</p>
@@ -332,13 +416,18 @@ export const DEFAULT_LUXURY_EMAIL_TEMPLATES: LuxuryEmailTemplateSeed[] = [
         <a href="{{campaignUrl}}" style="display:inline-block;background:#1D232E;color:#FFFFFF;text-decoration:none;padding:12px 26px;border-radius:999px;font-size:13px;font-weight:700;">تصفح التشكيلة الجديدة</a>
       </div>
     `.trim(),
-    variables: ['{{appName}}', '{{firstName}}', '{{messageBody}}', '{{campaignUrl}}'],
+    variables: [
+      "{{appName}}",
+      "{{firstName}}",
+      "{{messageBody}}",
+      "{{campaignUrl}}",
+    ],
   },
   {
-    key: 'messages:support_reply',
-    name: 'Réponse Support & Formulaire Contact',
-    subject: 'Re: {{subject}} — Service Client {{appName}}',
-    subjectAr: 'رد بخصوص: {{subject}} — خدمة حرفاء {{appName}}',
+    key: "messages:support_reply",
+    name: "Réponse Support & Formulaire Contact",
+    subject: "Re: {{subject}} — Service Client {{appName}}",
+    subjectAr: "رد بخصوص: {{subject}} — خدمة حرفاء {{appName}}",
     bodyHtml: `
       <p style="margin:0 0 12px;font-size:15px;color:#1D232E;">Bonjour <strong>{{customerName}}</strong>,</p>
       <div style="margin:14px 0 18px;padding:18px;border-radius:14px;background:#FBF9F4;border:1px solid #E6E1D6;border-left:4px solid #C59B27;font-size:14px;line-height:1.75;color:#1D232E;">
@@ -361,13 +450,19 @@ export const DEFAULT_LUXURY_EMAIL_TEMPLATES: LuxuryEmailTemplateSeed[] = [
         <strong style="color:#9A7414;">خدمة الحرفاء — {{appName}}</strong>
       </p>
     `.trim(),
-    variables: ['{{appName}}', '{{customerName}}', '{{subject}}', '{{replyBody}}', '{{companyPhone}}'],
+    variables: [
+      "{{appName}}",
+      "{{customerName}}",
+      "{{subject}}",
+      "{{replyBody}}",
+      "{{companyPhone}}",
+    ],
   },
   {
-    key: 'orders:status_update',
-    name: 'Confirmation Livraison & Documents Commande (FAC/BL)',
-    subject: '{{appName}} — Commande #{{orderNumber}} : {{statusLabel}}',
-    subjectAr: '{{appName}} — طلبكم رقم #{{orderNumber}} : {{statusLabel}}',
+    key: "orders:status_update",
+    name: "Confirmation Livraison & Documents Commande (FAC/BL)",
+    subject: "{{appName}} — Commande #{{orderNumber}} : {{statusLabel}}",
+    subjectAr: "{{appName}} — طلبكم رقم #{{orderNumber}} : {{statusLabel}}",
     bodyHtml: `
       <p style="margin:0 0 12px;font-size:15px;color:#1D232E;">Bonjour <strong>{{customerName}}</strong>,</p>
       <p style="margin:0 0 16px;font-size:14px;line-height:1.7;color:#475569;">
@@ -424,7 +519,16 @@ export const DEFAULT_LUXURY_EMAIL_TEMPLATES: LuxuryEmailTemplateSeed[] = [
         <a href="{{trackingUrl}}" style="display:inline-block;background:#C59B27;color:#FFFFFF;text-decoration:none;padding:11px 24px;border-radius:999px;font-size:13px;font-weight:700;">متابعة الطلبية</a>
       </div>
     `.trim(),
-    variables: ['{{appName}}', '{{customerName}}', '{{orderNumber}}', '{{statusLabel}}', '{{totalAmount}}', '{{documentsList}}', '{{customNote}}', '{{trackingUrl}}'],
+    variables: [
+      "{{appName}}",
+      "{{customerName}}",
+      "{{orderNumber}}",
+      "{{statusLabel}}",
+      "{{totalAmount}}",
+      "{{documentsList}}",
+      "{{customNote}}",
+      "{{trackingUrl}}",
+    ],
   },
 ];
 
@@ -432,44 +536,54 @@ function safeJsonParse(raw: string | null | undefined): Record<string, any> {
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
   }
 }
 
 export function escapeHtml(input: string): string {
-  return String(input || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+  return String(input || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 export function sanitizeSafeEmailUrl(raw: string): string {
-  const s = String(raw || '').trim();
-  if (!s) return '#';
-  if (s.startsWith('/') || /^https?:\/\//i.test(s) || /^mailto:/i.test(s)) {
+  const s = String(raw || "").trim();
+  if (!s) return "#";
+  if (s.startsWith("/") || /^https?:\/\//i.test(s) || /^mailto:/i.test(s)) {
     return escapeHtml(s);
   }
-  return '#';
+  return "#";
 }
 
 export function formatPlainTextToHtml(text: string): string {
-  const trimmed = String(text || '').trim();
-  if (!trimmed) return '';
-  return escapeHtml(trimmed).replace(/\r?\n/g, '<br/>');
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return "";
+  return escapeHtml(trimmed).replace(/\r?\n/g, "<br/>");
 }
 
 export function normalizeEmailLocale(locale?: string | null): EmailLocale {
-  return String(locale || '').trim().toUpperCase() === 'AR' ? 'AR' : 'FR';
+  return String(locale || "")
+    .trim()
+    .toUpperCase() === "AR"
+    ? "AR"
+    : "FR";
 }
 
-export function buildCustomNoteBlock(note?: string, locale: EmailLocale = 'FR'): string {
-  const clean = String(note || '').trim();
-  if (!clean) return '';
-  const borderRule = locale === 'AR' ? 'border-right:4px solid #C59B27;' : 'border-left:4px solid #C59B27;';
+export function buildCustomNoteBlock(
+  note?: string,
+  locale: EmailLocale = "FR",
+): string {
+  const clean = String(note || "").trim();
+  if (!clean) return "";
+  const borderRule =
+    locale === "AR"
+      ? "border-right:4px solid #C59B27;"
+      : "border-left:4px solid #C59B27;";
   return `<div style="margin:16px 0;padding:14px 16px;background:#FBF9F4;${borderRule}border-radius:10px;font-size:13px;line-height:1.7;color:#1D232E;">${formatPlainTextToHtml(clean)}</div>`;
 }
 
@@ -478,22 +592,26 @@ export function interpolateTemplateString(
   variables: Record<string, any>,
   options: { rawHtmlKeys?: Set<string> } = {},
 ): string {
-  const rawHtmlKeys = options.rawHtmlKeys || new Set(['customNoteBlock', 'documentsList']);
-  return String(templateText || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, rawKey) => {
-    const val = variables[rawKey];
-    if (val === undefined || val === null) return '';
-    const str = String(val);
-    if (rawHtmlKeys.has(rawKey)) {
-      return str;
-    }
-    if (rawKey === 'messageBody' || rawKey === 'replyBody') {
-      return formatPlainTextToHtml(str);
-    }
-    if (/Url$|Link$/i.test(rawKey)) {
-      return sanitizeSafeEmailUrl(str);
-    }
-    return escapeHtml(str);
-  });
+  const rawHtmlKeys =
+    options.rawHtmlKeys || new Set(["customNoteBlock", "documentsList"]);
+  return String(templateText || "").replace(
+    /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g,
+    (_match, rawKey) => {
+      const val = variables[rawKey];
+      if (val === undefined || val === null) return "";
+      const str = String(val);
+      if (rawHtmlKeys.has(rawKey)) {
+        return str;
+      }
+      if (rawKey === "messageBody" || rawKey === "replyBody") {
+        return formatPlainTextToHtml(str);
+      }
+      if (/Url$|Link$/i.test(rawKey)) {
+        return sanitizeSafeEmailUrl(str);
+      }
+      return escapeHtml(str);
+    },
+  );
 }
 
 export function wrapWithLuxuryEmailShell(opts: {
@@ -508,47 +626,55 @@ export function wrapWithLuxuryEmailShell(opts: {
   websiteUrl?: string;
   mode?: EmailRenderMode;
 }): string {
-  const trimmed = String(opts.innerHtml || '').trim();
+  const trimmed = String(opts.innerHtml || "").trim();
   if (/data-royal-email-shell|<!DOCTYPE\s+html|<html[\s>]/i.test(trimmed)) {
     return trimmed;
   }
 
-  const isAr = opts.locale === 'AR';
-  const dir = isAr ? 'rtl' : 'ltr';
-  const align = isAr ? 'right' : 'left';
+  const isAr = opts.locale === "AR";
+  const dir = isAr ? "rtl" : "ltr";
+  const align = isAr ? "right" : "left";
   const fontFamily = isAr
     ? `'Tahoma','Arial','Segoe UI',sans-serif`
     : `'Poppins','Segoe UI','Helvetica Neue',Arial,sans-serif`;
 
-  const resolvedWebsite = (opts.websiteUrl || DEFAULT_WEBSITE_URL).replace(/\/+$/, '');
-  const rawLogo = String(opts.logoUrl || '/images/royal-logo.jpg').trim();
+  const resolvedWebsite = (opts.websiteUrl || DEFAULT_WEBSITE_URL).replace(
+    /\/+$/,
+    "",
+  );
+  const rawLogo = String(opts.logoUrl || "/images/royal-logo.jpg").trim();
   const localAsset = resolveBrandLogoAsset(rawLogo);
-  const mode: EmailRenderMode = opts.mode || 'email';
+  const mode: EmailRenderMode = opts.mode || "email";
 
   let resolvedLogo: string;
-  if (mode === 'preview') {
+  if (mode === "preview") {
     if (localAsset && isNonPublicOrDefaultLogoUrl(rawLogo)) {
-      resolvedLogo = `data:${localAsset.mimeType};base64,${localAsset.buffer.toString('base64')}`;
-    } else if (rawLogo.startsWith('http') || rawLogo.startsWith('data:')) {
+      resolvedLogo = `data:${localAsset.mimeType};base64,${localAsset.buffer.toString("base64")}`;
+    } else if (rawLogo.startsWith("http") || rawLogo.startsWith("data:")) {
       resolvedLogo = rawLogo;
     } else {
-      resolvedLogo = rawLogo.startsWith('/') ? rawLogo : '/images/royal-logo.jpg';
+      resolvedLogo = rawLogo.startsWith("/")
+        ? rawLogo
+        : "/images/royal-logo.jpg";
     }
   } else if (localAsset && isNonPublicOrDefaultLogoUrl(rawLogo)) {
     resolvedLogo = `cid:${ROYAL_EMAIL_LOGO_CID}`;
   } else {
-    resolvedLogo = rawLogo.startsWith('http')
+    resolvedLogo = rawLogo.startsWith("http")
       ? rawLogo
-      : `${resolvedWebsite}${rawLogo.startsWith('/') ? rawLogo : '/images/royal-logo.jpg'}`;
+      : `${resolvedWebsite}${rawLogo.startsWith("/") ? rawLogo : "/images/royal-logo.jpg"}`;
   }
-  const badge = opts.badgeText || (isAr ? 'رسالة رسمية • رويال' : 'Maison Royal Officiel');
-  const subtitle = isAr ? 'الأجهزة الكهرومنزلية الفاخرة' : 'Électroménager & Maison Haut de Gamme';
+  const badge =
+    opts.badgeText || (isAr ? "رسالة رسمية • رويال" : "Maison Royal Officiel");
+  const subtitle = isAr
+    ? "الأجهزة الكهرومنزلية الفاخرة"
+    : "Électroménager & Maison Haut de Gamme";
   const footerHint = isAr
-    ? 'شكراً لثقتكم في رويال — هذه الرسالة مرسلة تلقائياً أو عبر خدمة الحرفاء.'
-    : 'Merci pour votre confiance — Courriel émis via la plateforme officielle Royal.';
+    ? "شكراً لثقتكم في رويال — هذه الرسالة مرسلة تلقائياً أو عبر خدمة الحرفاء."
+    : "Merci pour votre confiance — Courriel émis via la plateforme officielle Royal.";
 
   return `
-<div data-royal-email-shell="1" dir="${dir}" lang="${isAr ? 'ar' : 'fr'}" style="background:#F7F5EE;padding:28px 14px;font-family:${fontFamily};color:#1D232E;">
+<div data-royal-email-shell="1" dir="${dir}" lang="${isAr ? "ar" : "fr"}" style="background:#F7F5EE;padding:28px 14px;font-family:${fontFamily};color:#1D232E;">
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:620px;margin:0 auto;background:#FFFFFF;border:1px solid #E6E1D6;border-radius:20px;overflow:hidden;">
     <tr>
       <td style="height:5px;background:linear-gradient(90deg,#9A7414 0%,#C59B27 50%,#E6D6A6 100%);font-size:0;line-height:0;">&nbsp;</td>
@@ -560,7 +686,7 @@ export function wrapWithLuxuryEmailShell(opts: {
             <td style="text-align:${align};vertical-align:middle;">
               <table role="presentation" cellspacing="0" cellpadding="0" style="display:inline-table;">
                 <tr>
-                  <td style="vertical-align:middle;padding-${isAr ? 'left' : 'right'}:12px;">
+                  <td style="vertical-align:middle;padding-${isAr ? "left" : "right"}:12px;">
                     <img src="${escapeHtml(resolvedLogo)}" alt="${escapeHtml(opts.appName)}" width="42" height="42" style="display:block;width:42px;height:42px;object-fit:cover;border-radius:12px;border:1px solid #E6D6A6;" />
                   </td>
                   <td style="vertical-align:middle;text-align:${align};">
@@ -570,7 +696,7 @@ export function wrapWithLuxuryEmailShell(opts: {
                 </tr>
               </table>
             </td>
-            <td style="text-align:${isAr ? 'left' : 'right'};vertical-align:middle;">
+            <td style="text-align:${isAr ? "left" : "right"};vertical-align:middle;">
               <span style="display:inline-block;padding:5px 11px;border-radius:999px;background:#FBF6E8;border:1px solid #E6D6A6;color:#9A7414;font-size:10px;font-weight:800;white-space:nowrap;">${escapeHtml(badge)}</span>
             </td>
           </tr>
@@ -585,10 +711,10 @@ export function wrapWithLuxuryEmailShell(opts: {
     <tr>
       <td style="padding:18px 28px;background:#FBF9F4;border-top:1px solid #EFECE6;text-align:${align};">
         <div style="font-size:11px;font-weight:700;color:#1D232E;margin-bottom:4px;">
-          ${escapeHtml(opts.appName)}${opts.address ? ` — ${escapeHtml(opts.address)}` : ''}
+          ${escapeHtml(opts.appName)}${opts.address ? ` — ${escapeHtml(opts.address)}` : ""}
         </div>
         <div style="font-size:11px;color:#64748B;">
-          ${opts.phone ? `${escapeHtml(opts.phone)} • ` : ''}${escapeHtml(opts.email || '')}
+          ${opts.phone ? `${escapeHtml(opts.phone)} • ` : ""}${escapeHtml(opts.email || "")}
         </div>
         <div style="font-size:10px;color:#94A3B8;margin-top:8px;">
           ${escapeHtml(footerHint)}
@@ -600,27 +726,40 @@ export function wrapWithLuxuryEmailShell(opts: {
   `.trim();
 }
 
-export async function loadEmailIdentityAndSmtp(prisma: PrismaService): Promise<EmailIdentityInfo> {
+export async function loadEmailIdentityAndSmtp(
+  prisma: PrismaService,
+): Promise<EmailIdentityInfo> {
   const rows = await prisma.settings.findMany({
-    where: { key: { in: ['sys.smtp', 'sys.generalSettings', 'cms.identity'] } },
+    where: { key: { in: ["sys.smtp", "sys.generalSettings", "cms.identity"] } },
   });
   const map = new Map(rows.map((r) => [r.key, safeJsonParse(r.value)]));
-  const smtpCfg = map.get('sys.smtp') || {};
-  const gen = map.get('sys.generalSettings') || {};
-  const identity = map.get('cms.identity') || {};
+  const smtpCfg = map.get("sys.smtp") || {};
+  const gen = map.get("sys.generalSettings") || {};
+  const identity = map.get("cms.identity") || {};
 
-  const appName = identity.appName || gen.appName || 'Royal — Électro de Maison';
+  const appName =
+    identity.appName || gen.appName || "Royal — Électro de Maison";
   const companyName = identity.companyName || gen.companyName || appName;
-  const logoUrl = identity.logoUrl || '/images/royal-logo.jpg';
-  const email = identity.email || gen.email || smtpCfg.fromEmail || 'royaltn24@gmail.com';
-  const phone = identity.phone || gen.phone || '48 091 914';
-  const address = identity.address || gen.address || 'Mahdia 5100, Tunisie';
+  const logoUrl = identity.logoUrl || "/images/royal-logo.jpg";
+  const email =
+    identity.email || gen.email || smtpCfg.fromEmail || "royaltn24@gmail.com";
+  const phone = identity.phone || gen.phone || "48 091 914";
+  const address = identity.address || gen.address || "Mahdia 5100, Tunisie";
   const websiteUrl =
     (gen.canonicalBaseUrl && String(gen.canonicalBaseUrl).trim()) ||
     process.env.FRONTEND_URL ||
     DEFAULT_WEBSITE_URL;
 
-  return { appName, companyName, logoUrl, email, phone, address, websiteUrl, smtpCfg };
+  return {
+    appName,
+    companyName,
+    logoUrl,
+    email,
+    phone,
+    address,
+    websiteUrl,
+    smtpCfg,
+  };
 }
 
 export async function ensureLuxuryEmailTemplateDefaults(prisma: PrismaService) {
@@ -657,7 +796,13 @@ export async function ensureLuxuryEmailTemplateDefaults(prisma: PrismaService) {
         data: {
           ...(!found.subjectAr ? { subjectAr: seed.subjectAr } : {}),
           ...(!found.bodyHtmlAr ? { bodyHtmlAr: seed.bodyHtmlAr } : {}),
-          ...(isPlainOldSeed ? { subject: seed.subject, bodyHtml: seed.bodyHtml, variables: seed.variables as any } : {}),
+          ...(isPlainOldSeed
+            ? {
+                subject: seed.subject,
+                bodyHtml: seed.bodyHtml,
+                variables: seed.variables as any,
+              }
+            : {}),
         },
       });
     }
@@ -684,23 +829,31 @@ export async function renderLocalizedEmail(
 
   let tpl: any = null;
   if (params.templateId) {
-    tpl = await prisma.emailTemplate.findUnique({ where: { id: params.templateId } });
+    tpl = await prisma.emailTemplate.findUnique({
+      where: { id: params.templateId },
+    });
   }
   if (!tpl && params.templateKey) {
-    tpl = await prisma.emailTemplate.findUnique({ where: { key: params.templateKey } });
+    tpl = await prisma.emailTemplate.findUnique({
+      where: { key: params.templateKey },
+    });
   }
   const fallbackSeed =
     DEFAULT_LUXURY_EMAIL_TEMPLATES.find((d) => d.key === params.templateKey) ||
     DEFAULT_LUXURY_EMAIL_TEMPLATES[0];
 
-  const useAr = requestedLocale === 'AR';
+  const useAr = requestedLocale === "AR";
   const rawSubject =
     (params.customSubject && params.customSubject.trim()) ||
-    (useAr ? tpl?.subjectAr || fallbackSeed.subjectAr : tpl?.subject || fallbackSeed.subject);
+    (useAr
+      ? tpl?.subjectAr || fallbackSeed.subjectAr
+      : tpl?.subject || fallbackSeed.subject);
 
   const rawBody =
     (params.customBodyHtml && params.customBodyHtml.trim()) ||
-    (useAr ? tpl?.bodyHtmlAr || fallbackSeed.bodyHtmlAr : tpl?.bodyHtml || fallbackSeed.bodyHtml);
+    (useAr
+      ? tpl?.bodyHtmlAr || fallbackSeed.bodyHtmlAr
+      : tpl?.bodyHtml || fallbackSeed.bodyHtml);
 
   const mergedVars: Record<string, any> = {
     appName: identity.appName,
@@ -708,12 +861,12 @@ export async function renderLocalizedEmail(
     companyPhone: identity.phone,
     companyEmail: identity.email,
     storeUrl: identity.websiteUrl,
-    campaignUrl: `${identity.websiteUrl.replace(/\/+$/, '')}/articles`,
-    loginUrl: `${identity.websiteUrl.replace(/\/+$/, '')}/login`,
-    resetLink: `${identity.websiteUrl.replace(/\/+$/, '')}/login`,
-    verifyLink: `${identity.websiteUrl.replace(/\/+$/, '')}/register`,
-    trackingUrl: `${identity.websiteUrl.replace(/\/+$/, '')}/track-order`,
-    expireTime: requestedLocale === 'AR' ? '15 دقيقة' : '15 minutes',
+    campaignUrl: `${identity.websiteUrl.replace(/\/+$/, "")}/articles`,
+    loginUrl: `${identity.websiteUrl.replace(/\/+$/, "")}/login`,
+    resetLink: `${identity.websiteUrl.replace(/\/+$/, "")}/login`,
+    verifyLink: `${identity.websiteUrl.replace(/\/+$/, "")}/register`,
+    trackingUrl: `${identity.websiteUrl.replace(/\/+$/, "")}/track-order`,
+    expireTime: requestedLocale === "AR" ? "15 دقيقة" : "15 minutes",
     ...(params.variables || {}),
   };
 
@@ -727,14 +880,15 @@ export async function renderLocalizedEmail(
       : wrapWithLuxuryEmailShell({
           appName: identity.appName,
           logoUrl: identity.logoUrl,
-          badgeText: params.badgeText || (useAr ? 'رسالة رسمية • رويال' : tpl?.name),
+          badgeText:
+            params.badgeText || (useAr ? "رسالة رسمية • رويال" : tpl?.name),
           innerHtml: compiledInnerHtml,
           locale: requestedLocale,
           phone: identity.phone,
           email: identity.email,
           address: identity.address,
           websiteUrl: identity.websiteUrl,
-          mode: params.mode || 'email',
+          mode: params.mode || "email",
         });
 
   return {
@@ -762,7 +916,9 @@ export async function sendLoggedSmtpEmail(
 ) {
   let smtp = opts.smtpCfg;
   if (!smtp || !smtp.host) {
-    const row = await prisma.settings.findUnique({ where: { key: 'sys.smtp' } });
+    const row = await prisma.settings.findUnique({
+      where: { key: "sys.smtp" },
+    });
     smtp = safeJsonParse(row?.value);
   }
   const hasCreds = Boolean(smtp?.host && smtp?.user && smtp?.password);
@@ -772,13 +928,13 @@ export async function sendLoggedSmtpEmail(
         templateId: opts.templateId || null,
         to: opts.to,
         subject: opts.subject,
-        status: 'FAILED',
-        error: 'Configuration SMTP manquante dans /dashboard/root/smtp',
+        status: "FAILED",
+        error: "Configuration SMTP manquante dans /dashboard/root/smtp",
         attempts: 1,
       },
     });
     throw new Error(
-      'Configuration SMTP manquante dans Système > Paramètres > SMTP (/dashboard/root/smtp).',
+      "Configuration SMTP manquante dans Système > Paramètres > SMTP (/dashboard/root/smtp).",
     );
   }
 
@@ -786,9 +942,10 @@ export async function sendLoggedSmtpEmail(
     let finalHtmlBody = opts.htmlBody;
     const inlineAttachments: SmtpAttachment[] = [];
     const identityRow = await prisma.settings
-      .findUnique({ where: { key: 'cms.identity' } })
+      .findUnique({ where: { key: "cms.identity" } })
       .catch(() => null);
-    const configuredLogoUrl = safeJsonParse(identityRow?.value).logoUrl || '/images/royal-logo.jpg';
+    const configuredLogoUrl =
+      safeJsonParse(identityRow?.value).logoUrl || "/images/royal-logo.jpg";
 
     // Rewrite any local/relative logo <img src> in custom templates cleanly to CID and attach inline
     finalHtmlBody = finalHtmlBody.replace(
@@ -804,7 +961,7 @@ export async function sendLoggedSmtpEmail(
           contentType: logoAsset.mimeType,
           content: logoAsset.buffer,
           cid: ROYAL_EMAIL_LOGO_CID,
-          disposition: 'inline',
+          disposition: "inline",
         });
       }
     }
@@ -821,7 +978,7 @@ export async function sendLoggedSmtpEmail(
         templateId: opts.templateId || null,
         to: opts.to,
         subject: opts.subject,
-        status: 'SENT',
+        status: "SENT",
         sentAt: new Date(),
         attempts: 1,
       },
@@ -833,7 +990,7 @@ export async function sendLoggedSmtpEmail(
         templateId: opts.templateId || null,
         to: opts.to,
         subject: opts.subject,
-        status: 'FAILED',
+        status: "FAILED",
         error: String(err?.message || err).slice(0, 500),
         attempts: 1,
       },

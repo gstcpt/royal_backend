@@ -71,7 +71,15 @@ export class AuditInterceptor implements NestInterceptor {
     // Deep-sanitize request payload (passwords, tokens, API secrets, credentials)
     const sanitizedBody = body ? redactAuditSecrets(body) : null;
 
-    const clientIp = (ip || headers['x-forwarded-for'] || req.socket?.remoteAddress || '127.0.0.1') as string;
+    const rawForwarded = String(headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const clientIp = String(
+      headers['cf-connecting-ip'] ||
+        headers['x-real-ip'] ||
+        rawForwarded ||
+        ip ||
+        req.socket?.remoteAddress ||
+        '127.0.0.1',
+    );
     const userAgent = (headers['user-agent'] as string) || 'Royal-Client';
 
     const isFastInteractiveRoute =
