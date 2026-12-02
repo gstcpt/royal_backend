@@ -3,7 +3,9 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
+import * as crypto from 'node:crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
@@ -1182,5 +1184,139 @@ export class ProductsService {
       status: updated.status,
       message: `Statut de l’article mis à jour: ${updated.status}`,
     };
+  }
+
+  /**
+   * Generates a live Meta Commerce Manager CSV product feed using dynamic settings from sys.marketingPixels.
+   */
+  async getMetaCatalogCsv(token?: string): Promise<string> {
+    const setting = await this.prisma.settings.findUnique({
+      where: { key: 'sys.marketingPixels' },
+    });
+    let pix: Record<string, any> = {};
+    if (setting?.value) {
+      try {
+        pix = JSON.parse(setting.value);
+      } catch {
+        pix = {};
+      }
+    }
+
+    if (pix.metaCatalogEnabled === false) {
+      throw new NotFoundException('Catalogue Meta désactivé.');
+    }
+
+    const expectedToken = String(pix.metaCatalogFeedToken || '').trim();
+    if (expectedToken) {
+      const provided = String(token || '').trim();
+      const a = Buffer.from(provided);
+      const b = Buffer.from(expectedToken);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        throw new ForbiddenException('Jeton de flux catalogue Meta invalide.');
+      }
+    }
+
+    const rawBase = String(pix.canonicalBaseUrl || process.env.FRONTEND_URL || 'https://royalelectro.tn')
+      .trim()
+      .replace(/\/+$/, '');
+    const baseOrigin = /^https?:\/\//i.test(rawBase) ? rawBase : 'https://royalelectro.tn';
+    const currency = String(pix.metaCatalogCurrency || 'TND').trim().toUpperCase() || 'TND';
+    const includeOos = pix.metaCatalogIncludeOutOfStock !== false;
+    const defaultCategory = String(
+      pix.metaCatalogDefaultCategory || 'Home & Garden > Kitchen & Dining > Kitchen Appliances',
+    ).trim();
+
+    const products = await this.prisma.product.findMany({
+      where: {
+        status: ProductStatus.ACTIVE,
+        deletedAt: null,
+      },
+      include: {
+        brand: { select: { name: true } },
+        category: { select: { name: true } },
+        images: { orderBy: [{ isPrimary: 'desc' }, { sortOrder: 'asc' }] },
+        variants: {
+          where: { isActive: true },
+          include: {
+            stock: { select: { physicalQty: true, reservedQty: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const csvEscape = (val: unknown): string => {
+      const s = String(val ?? '').replace(/\r?\n|\r/g, ' ').trim();
+      if (/[",]/.test(s)) {
+        return `"${s.replace(/"/g, '""')}"`;
+      }
+      return s;
+    };
+
+    const stripHtml = (val: unknown): string =>
+      String(val ?? '')
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const headers = [
+      'id',
+      'title',
+      'description',
+      'availability',
+      'condition',
+      'price',
+      'sale_price',
+      'link',
+      'image_link',
+      'brand',
+      'google_product_category',
+      'custom_label_0',
+    ];
+
+    const rows: string[] = [headers.join(',')];
+
+    for (const p of products) {
+      const totalStock = (p.variants || []).reduce((acc, v) => {
+        const vStock = (v.stock || []).reduce(
+          (sAcc, s) => sAcc + Math.max(0, Number(s.physicalQty || 0) - Number(s.reservedQty || 0)),
+          0,
+        );
+        return acc + vStock;
+      }, 0);
+
+      if (!includeOos && totalStock <= 0) continue;
+
+      const primaryVar = (p.variants || [])[0] as any;
+      const basePrice = Number(primaryVar?.sellingPrice || p.basePrice || 0);
+      const promoPrice = primaryVar?.promoPrice ? Number(primaryVar.promoPrice) : 0;
+      const hasPromo = promoPrice > 0 && promoPrice < basePrice;
+
+      const rawImg = p.images?.[0]?.url || '/images/royal-logo.jpg';
+      const imageLink = rawImg.startsWith('http')
+        ? rawImg
+        : `${baseOrigin}${rawImg.startsWith('/') ? '' : '/'}${rawImg}`;
+
+      const desc = stripHtml(p.shortDescription || p.description || p.name).slice(0, 4900) || p.name;
+
+      rows.push(
+        [
+          csvEscape(p.id),
+          csvEscape(String(p.name || '').slice(0, 150)),
+          csvEscape(desc),
+          csvEscape(totalStock > 0 ? 'in stock' : 'out of stock'),
+          'new',
+          csvEscape(`${basePrice.toFixed(3)} ${currency}`),
+          hasPromo ? csvEscape(`${promoPrice.toFixed(3)} ${currency}`) : '',
+          csvEscape(`${baseOrigin}/articles/${p.slug}`),
+          csvEscape(imageLink),
+          csvEscape(p.brand?.name || 'Royal'),
+          csvEscape(p.category?.name || defaultCategory),
+          csvEscape(p.sku || ''),
+        ].join(','),
+      );
+    }
+
+    return rows.join('\n');
   }
 }

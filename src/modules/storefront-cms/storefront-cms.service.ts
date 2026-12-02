@@ -6433,6 +6433,13 @@ export class StorefrontCmsService {
         trackPurchase: true,
         trackWishlist: true,
         trackViewContent: true,
+        metaCatalogEnabled: true,
+        metaCatalogId: "",
+        metaCatalogFeedToken: "",
+        metaCatalogIncludeOutOfStock: true,
+        metaCatalogCurrency: "TND",
+        metaCatalogDefaultCategory:
+          "Home & Garden > Kitchen & Dining > Kitchen Appliances",
       };
     }
     if (key === "smtp") {
@@ -8467,6 +8474,9 @@ export class StorefrontCmsService {
       if (!isRoot && val.metaCapiAccessToken) {
         val.metaCapiAccessToken = "********";
       }
+      if (!isRoot && val.metaCatalogFeedToken) {
+        val.metaCatalogFeedToken = "********";
+      }
       return {
         ...data,
         value: {
@@ -8563,6 +8573,9 @@ export class StorefrontCmsService {
       delete nextPix.hasTokenLeakInVerification;
       if (nextPix.metaCapiAccessToken === "********") {
         nextPix.metaCapiAccessToken = existing.metaCapiAccessToken || "";
+      }
+      if (nextPix.metaCatalogFeedToken === "********") {
+        nextPix.metaCatalogFeedToken = existing.metaCatalogFeedToken || "";
       }
       if (
         isLikelyMetaAccessToken(nextPix.facebookDomainVerification) &&

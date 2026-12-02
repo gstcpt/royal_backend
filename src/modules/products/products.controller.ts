@@ -9,10 +9,12 @@ import {
   Param,
   Query,
   Req,
+  Res,
   UseGuards,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import {
   ApiTags,
   ApiOperation,
@@ -61,6 +63,20 @@ export class ProductsController {
   async compareProducts(@Query('ids') idsString: string) {
     const ids = idsString ? idsString.split(',').map((id) => id.trim()) : [];
     return this.productsService.compareProducts(ids);
+  }
+
+  @Public()
+  @Get('meta-catalog.csv')
+  @ApiOperation({ summary: 'Flux CSV dynamique du catalogue produits pour Meta Commerce Manager' })
+  async getMetaCatalogCsv(
+    @Query('token') token: string | undefined,
+    @Res() res: Response,
+  ) {
+    const csv = await this.productsService.getMetaCatalogCsv(token);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline; filename="royal-meta-catalog.csv"');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.send(csv);
   }
 
   @Public()

@@ -49,6 +49,7 @@ export function sanitizePublicMarketingPixelsConfig(raw: Record<string, any> | n
 
   delete src.metaCapiAccessToken;
   delete src.metaTestEventCode;
+  delete src.metaCatalogFeedToken;
 
   return {
     ...src,
