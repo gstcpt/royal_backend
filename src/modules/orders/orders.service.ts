@@ -978,11 +978,106 @@ export class OrdersService {
     );
   }
 
+  private isHighRankedUser(user?: any): boolean {
+    if (!user) return true; // Internal system call without HTTP user context
+    const roles: string[] = Array.isArray(user?.roles) ? user.roles : [];
+    return roles.includes('ROOT') || roles.includes('SUPER_ADMIN');
+  }
+
+  private async notifyHighRankedUsers(title: string, message: string, link: string) {
+    try {
+      const admins = await this.prisma.user.findMany({
+        where: {
+          isActive: true,
+          userRoles: { some: { role: { name: { in: ['ROOT', 'SUPER_ADMIN'] } } } },
+        },
+        select: { id: true },
+      });
+      if (admins.length === 0) return;
+      await this.prisma.notification.createMany({
+        data: admins.map((a) => ({
+          userId: a.id,
+          type: 'SYSTEM' as any,
+          title,
+          body: message,
+          link,
+          metadata: {
+            channel: 'ORDER_GOVERNANCE',
+            severity: 'WARNING',
+            targetRoles: 'ROOT,SUPER_ADMIN',
+          } as any,
+          isRead: false,
+        })),
+      });
+    } catch {
+      // Non-blocking notification
+    }
+  }
+
+  private async appendAutoStockOut(order: any, operatorName: string) {
+    try {
+      const genSetting = await this.prisma.settings.findUnique({ where: { key: 'sys.generalSettings' } });
+      const genVal = genSetting?.value ? JSON.parse(genSetting.value) : {};
+      if (genVal?.stockDeductionMode === 'MANUAL') return;
+
+      const stockOutSetting = await this.prisma.settings.findUnique({ where: { key: 'sys.stockOuts' } });
+      const existingList: any[] = stockOutSetting?.value ? JSON.parse(stockOutSetting.value) : [];
+      const arr = Array.isArray(existingList) ? existingList : [];
+      if (arr.some((s) => s?.destinationReference === order.reference)) return;
+
+      const showroomPos = order.pickupShowroomId
+        ? await this.prisma.pointOfSale.findUnique({
+            where: { id: order.pickupShowroomId },
+            include: { warehouse: true },
+          })
+        : null;
+      const defaultWh =
+        showroomPos?.warehouse ||
+        (await this.prisma.warehouse.findFirst({ where: { isDefault: true } }));
+
+      const items = (order.items || []).map((it: any) => ({
+        variantId: it.variantId || undefined,
+        name: it.productName || 'Article',
+        sku: it.sku || 'CMD',
+        locationCode: defaultWh?.code || 'WH-CENTRAL',
+        quantity: Number(it.quantity || 1),
+      }));
+      const totalPieces = items.reduce((s: number, it: any) => s + it.quantity, 0);
+
+      const newEntry = {
+        id: `bs-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        reference: `BS-${order.reference}`,
+        warehouseId: defaultWh?.id,
+        warehouseName: defaultWh?.name || 'Dépôt Principal',
+        destinationType: 'CUSTOMER_DELIVERY',
+        destinationReference: order.reference,
+        destinationRecipient: order.guestName || 'Client',
+        status: order.status === OrderStatus.DELIVERED ? 'DISPATCHED' : 'PACKED',
+        operatorName,
+        totalPieces,
+        packageCount: 1,
+        stockApplied: true,
+        createdAt: new Date().toISOString(),
+        dispatchedAt: order.status === OrderStatus.DELIVERED ? new Date().toISOString() : null,
+        items,
+      };
+      const serialized = JSON.stringify([newEntry, ...arr]);
+      await this.prisma.settings.upsert({
+        where: { key: 'sys.stockOuts' },
+        update: { value: serialized, updatedBy: operatorName },
+        create: { key: 'sys.stockOuts', value: serialized, group: 'system', updatedBy: operatorName },
+      });
+    } catch {
+      // Non-blocking stock-out sync
+    }
+  }
+
   async updateStatus(
     id: string,
     newStatus: OrderStatus,
     changedBy: string,
     comment?: string,
+    user?: any,
   ) {
     const order = await this.prisma.order.findUnique({
       where: { id },
@@ -1012,6 +1107,44 @@ export class OrdersService {
       throw new BadRequestException(
         "Une commande livrée ne peut plus changer de statut hormis pour remboursement.",
       );
+    }
+
+    if (user && !this.isHighRankedUser(user)) {
+      const existingGd = ((order.guestData || {}) as Record<string, any>);
+      const pendingEdit = {
+        requestedBy: changedBy,
+        requestedAt: new Date().toISOString(),
+        nextStatus: newStatus,
+        comment: comment || '',
+        changes: [
+          {
+            field: 'status',
+            label: 'Statut commande',
+            from: oldStatus,
+            to: newStatus,
+          },
+        ],
+      };
+      const updatedPending = await this.prisma.order.update({
+        where: { id: order.id },
+        data: {
+          guestData: { ...existingGd, pendingEdit } as any,
+        },
+        include: {
+          statusHistory: { orderBy: { createdAt: 'desc' } },
+          items: true,
+        },
+      });
+      await this.notifyHighRankedUsers(
+        `Validation modification requise — ${order.reference}`,
+        `${changedBy} demande le passage de ${oldStatus} à ${newStatus}.`,
+        `/dashboard/orders/${order.id}`,
+      );
+      return {
+        pendingApproval: true,
+        order: updatedPending,
+        message: 'Modification enregistrée en attente de validation par un responsable (ROOT / Super Admin).',
+      };
     }
 
     const updateData: any = {
@@ -1117,6 +1250,21 @@ export class OrdersService {
 
       return updated;
     });
+
+    const finalUpdated = await this.prisma.order.findUnique({
+      where: { id: order.id },
+      include: { statusHistory: { orderBy: { createdAt: "desc" } }, items: true, customer: true },
+    });
+    if (
+      finalUpdated &&
+      (newStatus === OrderStatus.CONFIRMED ||
+        newStatus === OrderStatus.READY_FOR_SHIPMENT ||
+        newStatus === OrderStatus.SHIPPED ||
+        newStatus === OrderStatus.DELIVERED)
+    ) {
+      await this.appendAutoStockOut(finalUpdated, changedBy);
+    }
+    return finalUpdated || order;
   }
 
   async trackGuestOrder(reference?: string, emailOrPhone?: string) {
@@ -1181,18 +1329,70 @@ export class OrdersService {
     };
   }
 
+  async reviewPendingEdit(id: string, decision: "APPROVE" | "REJECT", user: any) {
+    if (!this.isHighRankedUser(user)) {
+      throw new ForbiddenException("Seuls ROOT et SUPER_ADMIN peuvent valider ou rejeter une modification.");
+    }
+    const order = await this.prisma.order.findUnique({ where: { id } });
+    if (!order) throw new NotFoundException("Commande introuvable.");
+    const gd = ((order.guestData || {}) as Record<string, any>);
+    const pendingEdit = gd.pendingEdit;
+    if (!pendingEdit) {
+      return { ok: true, order, message: "Aucune modification en attente." };
+    }
+    const cleanGd = { ...gd };
+    delete cleanGd.pendingEdit;
+
+    if (decision === "APPROVE" && pendingEdit.nextStatus) {
+      await this.prisma.order.update({
+        where: { id: order.id },
+        data: { guestData: cleanGd as any },
+      });
+      const updated = await this.updateStatus(
+        order.id,
+        pendingEdit.nextStatus,
+        user?.email || "root",
+        `Modification validée (${pendingEdit.requestedBy})${pendingEdit.comment ? `: ${pendingEdit.comment}` : ""}`,
+        user,
+      );
+      return { ok: true, decision: "APPROVE", order: updated };
+    }
+
+    const rejected = await this.prisma.order.update({
+      where: { id: order.id },
+      data: { guestData: cleanGd as any },
+    });
+    return { ok: true, decision: "REJECT", order: rejected };
+  }
+
   async bulkAction(
     ids: string[],
     action: "STATUS" | "DELETE",
     status?: OrderStatus,
     changedBy = "admin",
     comment?: string,
+    user?: any,
   ) {
     const uniqueIds = Array.from(new Set((ids || []).filter(Boolean)));
     if (uniqueIds.length === 0) {
       return { updated: 0, skipped: 0, errors: [] as string[] };
     }
     if (action === "DELETE") {
+      if (user && !this.isHighRankedUser(user)) {
+        await this.notifyHighRankedUsers(
+          `Tentative de suppression de commande (${uniqueIds.length})`,
+          `${changedBy} a tenté de supprimer ${uniqueIds.length} commande(s). Action bloquée.`,
+          `/dashboard/orders`,
+        );
+        return {
+          restricted: true,
+          updated: 0,
+          deleted: 0,
+          skipped: uniqueIds.length,
+          errors: [] as string[],
+          message: "Action restreinte uniquement aux utilisateurs de haut rang (ROOT / Super Admin). Une notification a été envoyée aux responsables.",
+        };
+      }
       const res = await this.prisma.order.updateMany({
         where: { id: { in: uniqueIds } },
         data: { isDeleted: true },
@@ -1204,12 +1404,14 @@ export class OrdersService {
       };
     }
     let updated = 0;
+    let pendingApprovalCount = 0;
     let skipped = 0;
     const errors: string[] = [];
     if (status) {
       for (const id of uniqueIds) {
         try {
-          await this.updateStatus(id, status, changedBy, comment);
+          const r: any = await this.updateStatus(id, status, changedBy, comment, user);
+          if (r?.pendingApproval) pendingApprovalCount++;
           updated++;
         } catch (err: any) {
           skipped++;
@@ -1217,6 +1419,11 @@ export class OrdersService {
         }
       }
     }
-    return { updated, skipped, errors };
+    return {
+      updated,
+      pendingApproval: pendingApprovalCount > 0,
+      skipped,
+      errors,
+    };
   }
 }

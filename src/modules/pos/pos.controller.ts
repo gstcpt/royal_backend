@@ -81,7 +81,7 @@ export class PosController {
 
   @Post('sessions/:id/close')
   @Permissions('pos:operate')
-  @ApiOperation({ summary: 'Clôturer la session de caisse avec comptage réel et calcul d’écart' })
+  @ApiOperation({ summary: 'Clôturer la session de caisse avec comptage réel et confirmation stock' })
   @ApiResponse({ status: 200, description: 'Session clôturée avec succès' })
   closeSession(
     @Param('id') sessionId: string,
@@ -90,6 +90,31 @@ export class PosController {
   ) {
     const cashierId = req.user?.id || 'cashier';
     return this.posService.closeSession(sessionId, dto, cashierId);
+  }
+
+  @Post('sessions/:id/pause')
+  @Permissions('pos:operate')
+  @ApiOperation({ summary: 'Mettre la session de caisse en pause sans clôturer le fond' })
+  pauseSession(@Param('id') sessionId: string, @Req() req: any) {
+    const cashierId = req.user?.email || req.user?.id || 'cashier';
+    return this.posService.pauseSession(sessionId, cashierId);
+  }
+
+  @Post('sessions/:id/resume')
+  @Permissions('pos:operate')
+  @ApiOperation({ summary: 'Reprendre la session de caisse en pause avec le même solde' })
+  resumeSession(@Param('id') sessionId: string) {
+    return this.posService.resumeSession(sessionId);
+  }
+
+  @Get('sales')
+  @Permissions('pos:view|pos:operate')
+  @ApiOperation({ summary: 'Lister les ventes récentes du Point de Vente (POS)' })
+  findSales(
+    @Query('limit') limit?: string,
+    @Query('registerId') registerId?: string,
+  ) {
+    return this.posService.findPosSales(Number(limit || 50), registerId);
   }
 
   @Post('sessions/:id/movements')

@@ -85,14 +85,27 @@ export class OrdersController {
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
   @Permissions('orders:update')
-  @ApiOperation({ summary: 'Faire évoluer le statut d’une commande (Workflow)' })
+  @ApiOperation({ summary: 'Faire évoluer le statut d’une commande (Workflow avec validation haut rang)' })
   updateStatus(
     @Param('id') id: string,
     @Body() dto: UpdateOrderStatusDto,
     @Req() req: any,
   ) {
     const changedBy = req.user?.email || req.user?.id || 'admin';
-    return this.ordersService.updateStatus(id, dto.status, changedBy, dto.comment);
+    return this.ordersService.updateStatus(id, dto.status, changedBy, dto.comment, req.user);
+  }
+
+  @Post(':id/review-edit')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
+  @Permissions('orders:update')
+  @ApiOperation({ summary: 'Valider ou rejeter une modification de commande en attente (ROOT / SUPER_ADMIN)' })
+  reviewPendingEdit(
+    @Param('id') id: string,
+    @Body() body: { decision: 'APPROVE' | 'REJECT' },
+    @Req() req: any,
+  ) {
+    return this.ordersService.reviewPendingEdit(id, body?.decision || 'REJECT', req.user);
   }
 
   @Post('bulk-action')
@@ -105,6 +118,6 @@ export class OrdersController {
     @Req() req: any,
   ) {
     const changedBy = req.user?.email || req.user?.id || 'admin';
-    return this.ordersService.bulkAction(body.ids || [], body.action, body.status, changedBy, body.comment);
+    return this.ordersService.bulkAction(body.ids || [], body.action, body.status, changedBy, body.comment, req.user);
   }
 }

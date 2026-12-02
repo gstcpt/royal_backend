@@ -1,7 +1,28 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsEnum, IsNumber, IsOptional, IsString, Min } from 'class-validator';
+import { IsArray, IsEnum, IsNumber, IsOptional, IsString, Min, ValidateNested } from 'class-validator';
 import { CashMovementType } from '@prisma/client';
+
+export class StockConfirmationItemDto {
+  @IsString()
+  @IsOptional()
+  variantId?: string;
+
+  @IsString()
+  productName: string;
+
+  @IsString()
+  @IsOptional()
+  sku?: string;
+
+  @Type(() => Number)
+  @IsNumber()
+  @Min(1)
+  quantity: number;
+
+  @IsString()
+  warehouseId: string;
+}
 
 export class OpenSessionDto {
   @ApiProperty({ example: 200.0, description: 'Fond de caisse initial en TND' })
@@ -27,6 +48,13 @@ export class CloseSessionDto {
   @IsString()
   @IsOptional()
   notes?: string;
+
+  @ApiPropertyOptional({ type: [StockConfirmationItemDto] })
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => StockConfirmationItemDto)
+  @IsOptional()
+  stockConfirmations?: StockConfirmationItemDto[];
 }
 
 export class CashMovementDto {

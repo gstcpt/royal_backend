@@ -100,6 +100,124 @@ export class PosService {
   }
 
   // 3. Cash Register Sessions
+  private async readJsonSetting<T>(key: string, fallback: T): Promise<T> {
+    const row = await this.prisma.settings.findUnique({ where: { key } });
+    if (!row?.value) return fallback;
+    try {
+      return JSON.parse(row.value) as T;
+    } catch {
+      return fallback;
+    }
+  }
+
+  private async writeJsonSetting(key: string, value: unknown, updatedBy = 'pos-system') {
+    const serialized = JSON.stringify(value);
+    await this.prisma.settings.upsert({
+      where: { key },
+      update: { value: serialized, updatedBy },
+      create: { key, value: serialized, group: 'system', updatedBy },
+    });
+  }
+
+  private async appendStockOutRecord(entry: {
+    reference: string;
+    warehouseId?: string;
+    warehouseName: string;
+    destinationType: 'CUSTOMER_DELIVERY' | 'INTER_WAREHOUSE_TRANSFER' | 'DAMAGED_SCRAP';
+    destinationReference: string;
+    destinationRecipient: string;
+    operatorName: string;
+    stockApplied: boolean;
+    items: Array<{ variantId?: string; name: string; sku: string; locationCode: string; quantity: number }>;
+  }) {
+    const existingList = await this.readJsonSetting<any[]>('sys.stockOuts', []);
+    const arr = Array.isArray(existingList) ? existingList : [];
+    if (arr.some((s) => s?.destinationReference === entry.destinationReference)) {
+      return;
+    }
+    const totalPieces = entry.items.reduce((s, it) => s + Number(it.quantity || 0), 0);
+    const record = {
+      id: `bs-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      reference: entry.reference,
+      warehouseId: entry.warehouseId,
+      warehouseName: entry.warehouseName,
+      destinationType: entry.destinationType,
+      destinationReference: entry.destinationReference,
+      destinationRecipient: entry.destinationRecipient,
+      status: entry.stockApplied ? 'DISPATCHED' : 'PICKING',
+      operatorName: entry.operatorName,
+      totalPieces,
+      packageCount: 1,
+      stockApplied: entry.stockApplied,
+      createdAt: new Date().toISOString(),
+      dispatchedAt: entry.stockApplied ? new Date().toISOString() : null,
+      items: entry.items,
+    };
+    await this.writeJsonSetting('sys.stockOuts', [record, ...arr], entry.operatorName);
+  }
+
+  async pauseSession(sessionId: string, cashierId: string) {
+    const session = await this.getCurrentSessionById(sessionId);
+    if (!session) throw new NotFoundException('Session de caisse introuvable.');
+    const pausedMap = await this.readJsonSetting<Record<string, any>>('sys.posPausedSessions', {});
+    pausedMap[sessionId] = {
+      pausedAt: new Date().toISOString(),
+      pausedBy: cashierId,
+      balanceAtPause: session.currentExpectedCash,
+    };
+    await this.writeJsonSetting('sys.posPausedSessions', pausedMap, cashierId);
+    return { ...session, isPaused: true, pausedAt: pausedMap[sessionId].pausedAt };
+  }
+
+  async resumeSession(sessionId: string) {
+    const pausedMap = await this.readJsonSetting<Record<string, any>>('sys.posPausedSessions', {});
+    if (pausedMap[sessionId]) {
+      delete pausedMap[sessionId];
+      await this.writeJsonSetting('sys.posPausedSessions', pausedMap, 'pos-resume');
+    }
+    const session = await this.getCurrentSessionById(sessionId);
+    if (!session) throw new NotFoundException('Session de caisse introuvable.');
+    return { ...session, isPaused: false, pausedAt: null };
+  }
+
+  private async getCurrentSessionById(sessionId: string) {
+    const session = await this.prisma.cashRegisterSession.findUnique({
+      where: { id: sessionId },
+    });
+    if (!session || session.closedAt) return null;
+    return this.getCurrentSession(session.registerId);
+  }
+
+  async findPosSales(limit = 50, registerId?: string) {
+    const take = Math.min(200, Math.max(1, Number(limit || 50)));
+    const orders = await this.prisma.order.findMany({
+      where: {
+        channel: OrderChannel.POS,
+        isDeleted: false,
+      },
+      include: {
+        items: true,
+        payments: true,
+        pickupShowroom: { select: { id: true, name: true, code: true, address: true, phone: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take,
+    });
+
+    const filtered = registerId
+      ? orders.filter((o) => (o.guestData as any)?.registerId === registerId)
+      : orders;
+
+    return filtered.map((o) => ({
+      ...o,
+      totalAmount: Number(o.totalAmount || 0),
+      subtotalAmount: Number(o.subtotalAmount || 0),
+      discountAmount: Number(o.discountAmount || 0),
+      taxAmount: Number(o.taxAmount || 0),
+      ticketToken: generateOrderProofToken(o.id, o.reference),
+    }));
+  }
+
   async getCurrentSession(registerId: string) {
     const session = await this.prisma.cashRegisterSession.findFirst({
       where: { registerId, closedAt: null },
@@ -132,6 +250,39 @@ export class PosService {
     }
 
     const expectedCurrentCash = cashInTotal.minus(cashOutTotal);
+    const pausedMap = await this.readJsonSetting<Record<string, any>>('sys.posPausedSessions', {});
+    const pauseInfo = pausedMap[session.id] || null;
+
+    const shiftCandidates = await this.prisma.order.findMany({
+      where: {
+        channel: OrderChannel.POS,
+        isDeleted: false,
+        createdAt: { gte: session.openedAt },
+      },
+      include: { items: true, payments: true },
+      orderBy: { createdAt: 'desc' },
+      take: 200,
+    });
+    const shiftOrders = shiftCandidates
+      .filter((o) => {
+        const gd = (o.guestData || {}) as Record<string, any>;
+        return !gd.registerId || gd.registerId === session.registerId;
+      })
+      .map((o) => ({
+        id: o.id,
+        reference: o.reference,
+        status: o.status,
+        guestName: o.guestName,
+        guestPhone: o.guestPhone,
+        guestData: o.guestData,
+        totalAmount: Number(o.totalAmount || 0),
+        discountAmount: Number(o.discountAmount || 0),
+        taxAmount: Number(o.taxAmount || 0),
+        createdAt: o.createdAt,
+        items: o.items,
+        payments: o.payments,
+        ticketToken: generateOrderProofToken(o.id, o.reference),
+      }));
 
     return {
       id: session.id,
@@ -143,6 +294,9 @@ export class PosService {
       openedAt: session.openedAt,
       openingBalance: Number(session.openingBalance),
       currentExpectedCash: expectedCurrentCash.toNumber(),
+      isPaused: Boolean(pauseInfo),
+      pausedAt: pauseInfo?.pausedAt || null,
+      shiftOrders,
       movementsCount: session.movements.length,
       movements: session.movements.map((m) => ({
         id: m.id,
@@ -215,7 +369,7 @@ export class PosService {
     const actual = new Decimal(dto.closingBalance);
     const discrepancy = actual.minus(expected);
 
-    return this.prisma.cashRegisterSession.update({
+    const closed = await this.prisma.cashRegisterSession.update({
       where: { id: sessionId },
       data: {
         closedAt: new Date(),
@@ -228,6 +382,74 @@ export class PosService {
         register: { include: { pos: true } },
       },
     });
+
+    const pausedMap = await this.readJsonSetting<Record<string, any>>('sys.posPausedSessions', {});
+    if (pausedMap[sessionId]) {
+      delete pausedMap[sessionId];
+      await this.writeJsonSetting('sys.posPausedSessions', pausedMap, cashierId);
+    }
+
+    if (Array.isArray(dto.stockConfirmations) && dto.stockConfirmations.length > 0) {
+      const genSettings = await this.readJsonSetting<Record<string, any>>('sys.generalSettings', {});
+      const isManualStock = genSettings?.stockDeductionMode === 'MANUAL';
+      const byWarehouse = new Map<string, typeof dto.stockConfirmations>();
+
+      for (const sc of dto.stockConfirmations) {
+        const whId = sc.warehouseId || closed.register?.pos?.warehouseId || '';
+        if (!byWarehouse.has(whId)) byWarehouse.set(whId, []);
+        byWarehouse.get(whId)!.push(sc);
+
+        if (isManualStock && sc.variantId) {
+          const stock = await this.prisma.stock.findUnique({
+            where: { variantId_warehouseId: { variantId: sc.variantId, warehouseId: whId } },
+          });
+          if (stock && stock.physicalQty >= sc.quantity) {
+            const before = stock.physicalQty;
+            const after = before - sc.quantity;
+            await this.prisma.stockMovement.create({
+              data: {
+                stockId: stock.id,
+                type: StockMovementType.SALE_OUT,
+                quantityDelta: -sc.quantity,
+                quantityBefore: before,
+                quantityAfter: after,
+                referenceType: 'POS_SHIFT_CLOSE',
+                referenceId: sessionId,
+                reason: `Clôture caisse ${closed.register?.name || 'POS'} (${closed.register?.pos?.name || ''})`,
+                performedBy: cashierId,
+              },
+            });
+            await this.prisma.stock.update({
+              where: { id: stock.id },
+              data: { physicalQty: after },
+            });
+          }
+        }
+      }
+
+      for (const [whId, whItems] of byWarehouse.entries()) {
+        const wh = whId ? await this.prisma.warehouse.findUnique({ where: { id: whId } }) : null;
+        await this.appendStockOutRecord({
+          reference: `BS-POS-${sessionId.slice(-6).toUpperCase()}`,
+          warehouseId: whId || undefined,
+          warehouseName: wh?.name || closed.register?.pos?.name || 'Dépôt Showroom',
+          destinationType: 'CUSTOMER_DELIVERY',
+          destinationReference: `SHIFT-${sessionId.slice(-6).toUpperCase()}`,
+          destinationRecipient: `Ventes Showroom (${closed.register?.pos?.name || 'POS'})`,
+          operatorName: cashierId,
+          stockApplied: true,
+          items: whItems.map((it) => ({
+            variantId: it.variantId,
+            name: it.productName,
+            sku: it.sku || 'POS',
+            locationCode: wh?.code || 'SHOWROOM',
+            quantity: it.quantity,
+          })),
+        });
+      }
+    }
+
+    return closed;
   }
 
   async addMovement(sessionId: string, dto: CashMovementDto) {
@@ -359,48 +581,53 @@ export class PosService {
           ? OrderStatus.CONFIRMED
           : OrderStatus.DELIVERED;
 
-    // 4. Atomic stock decrement, cash ledger & persistent Order record
+    const genSettings = await this.readJsonSetting<Record<string, any>>('sys.generalSettings', {});
+    const isAutoStock = genSettings?.stockDeductionMode !== 'MANUAL';
+
+    // 4. Atomic stock decrement (if automatic mode), cash ledger & persistent Order record
     const createdOrder = await this.prisma.$transaction(async (tx) => {
-      for (const item of dto.items) {
-        let stock = await tx.stock.findUnique({
-          where: {
-            variantId_warehouseId: {
-              variantId: item.variantId,
-              warehouseId,
-            },
-          },
-        });
-
-        if (!stock) {
-          stock = await tx.stock.findFirst({
+      if (isAutoStock) {
+        for (const item of dto.items) {
+          let stock = await tx.stock.findUnique({
             where: {
-              variantId: item.variantId,
-              physicalQty: { gte: item.quantity },
+              variantId_warehouseId: {
+                variantId: item.variantId,
+                warehouseId,
+              },
             },
-            orderBy: { physicalQty: 'desc' },
           });
-        }
 
-        if (stock && stock.physicalQty - stock.reservedQty >= item.quantity) {
-          const before = stock.physicalQty;
-          const after = before - item.quantity;
-          await tx.stockMovement.create({
-            data: {
-              stockId: stock.id,
-              type: StockMovementType.SALE_OUT,
-              quantityDelta: -item.quantity,
-              quantityBefore: before,
-              quantityAfter: after,
-              referenceType: 'POS_SALE',
-              referenceId: receiptNumber,
-              reason: `Vente POS ${pos.name} (${receiptNumber})`,
-              performedBy: cashierLabel,
-            },
-          });
-          await tx.stock.update({
-            where: { id: stock.id },
-            data: { physicalQty: after },
-          });
+          if (!stock) {
+            stock = await tx.stock.findFirst({
+              where: {
+                variantId: item.variantId,
+                physicalQty: { gte: item.quantity },
+              },
+              orderBy: { physicalQty: 'desc' },
+            });
+          }
+
+          if (stock && stock.physicalQty - stock.reservedQty >= item.quantity) {
+            const before = stock.physicalQty;
+            const after = before - item.quantity;
+            await tx.stockMovement.create({
+              data: {
+                stockId: stock.id,
+                type: StockMovementType.SALE_OUT,
+                quantityDelta: -item.quantity,
+                quantityBefore: before,
+                quantityAfter: after,
+                referenceType: 'POS_SALE',
+                referenceId: receiptNumber,
+                reason: `Vente POS ${pos.name} (${receiptNumber})`,
+                performedBy: cashierLabel,
+              },
+            });
+            await tx.stock.update({
+              where: { id: stock.id },
+              data: { physicalQty: after },
+            });
+          }
         }
       }
 
@@ -480,6 +707,29 @@ export class PosService {
 
       return order;
     });
+
+    if (isAutoStock) {
+      const wh = warehouseId
+        ? await this.prisma.warehouse.findUnique({ where: { id: warehouseId } })
+        : null;
+      await this.appendStockOutRecord({
+        reference: `BS-${receiptNumber}`,
+        warehouseId: warehouseId || undefined,
+        warehouseName: wh?.name || pos.name,
+        destinationType: 'CUSTOMER_DELIVERY',
+        destinationReference: receiptNumber,
+        destinationRecipient: dto.customerName || 'Client Showroom',
+        operatorName: cashierLabel,
+        stockApplied: true,
+        items: itemsDetails.map((d) => ({
+          variantId: d.variantId,
+          name: d.productName,
+          sku: d.sku,
+          locationCode: wh?.code || pos.code || 'SHOWROOM',
+          quantity: d.quantity,
+        })),
+      }).catch(() => null);
+    }
 
     // 5. Structure thermal receipt payload
     const ticketToken = generateOrderProofToken(createdOrder.id, createdOrder.reference);

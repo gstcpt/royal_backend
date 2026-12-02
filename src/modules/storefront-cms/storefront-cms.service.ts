@@ -7463,6 +7463,8 @@ export class StorefrontCmsService {
         freeShippingThreshold: 300,
         defaultShippingFee: 12,
         lowStockDefaultAlert: 10,
+        stockDeductionMode: "AUTOMATIC",
+        posDefaultOpeningBalance: 200,
         canonicalBaseUrl: "",
         forceHttps: false,
         maintenanceMode: false,
