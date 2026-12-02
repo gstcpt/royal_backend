@@ -12,6 +12,7 @@ import { OpenSessionDto, CloseSessionDto, CashMovementDto } from './dto/session-
 import { PosCheckoutDto, PosPaymentMethod } from './dto/pos-checkout.dto';
 import { CashMovementType, OrderChannel, OrderStatus, StockMovementType } from '@prisma/client';
 import { Decimal } from 'decimal.js';
+import { generateOrderProofToken } from '../../common/utils/security.util';
 
 @Injectable()
 export class PosService {
@@ -481,9 +482,11 @@ export class PosService {
     });
 
     // 5. Structure thermal receipt payload
+    const ticketToken = generateOrderProofToken(createdOrder.id, createdOrder.reference);
     return {
       orderId: createdOrder.id,
       receiptNumber,
+      ticketToken,
       status: mappedStatus,
       dateTime: new Date().toISOString(),
       pos: {

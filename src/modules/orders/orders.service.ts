@@ -934,6 +934,7 @@ export class OrdersService {
         couponCode: order.couponCode,
         createdAt: order.createdAt,
         guestName: order.guestName,
+        guestData: order.guestData,
         guestEmail: this.maskContactEmail(
           order.guestEmail || order.customer?.email,
         ),
