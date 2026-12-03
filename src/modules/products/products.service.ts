@@ -18,6 +18,11 @@ import { ProductStatus } from '@royal/shared-types';
 export class ProductsService {
   constructor(private readonly prisma: PrismaService) {}
 
+  private getVariantPriceAdjustment(attributesJson: any): number {
+    const val = Number(attributesJson?.priceAdjustment || 0);
+    return Number.isFinite(val) ? val : 0;
+  }
+
   /**
    * Admin paginated list of products with filters
    */
@@ -153,7 +158,11 @@ export class ProductsService {
         primaryImage: p.images[0]?.url || '/images/products/placeholder.jpg',
         variants: p.variants.map((v) => ({
           ...v,
-          sellingPrice: v.sellingPrice ? Number(v.sellingPrice) : Number(p.sellingPrice),
+          priceAdjustment: this.getVariantPriceAdjustment(v.attributesJson),
+          sellingPrice:
+            v.sellingPrice !== null && v.sellingPrice !== undefined
+              ? Number(v.sellingPrice)
+              : null,
         })),
         availableStock: totalStock,
         variantsCount: p._count.variants,
@@ -444,7 +453,11 @@ export class ProductsService {
           id: v.id,
           sku: v.sku,
           name: v.name,
-          sellingPrice: v.sellingPrice ? Number(v.sellingPrice) : Number(p.sellingPrice),
+          priceAdjustment: this.getVariantPriceAdjustment(v.attributesJson),
+          sellingPrice:
+            v.sellingPrice !== null && v.sellingPrice !== undefined
+              ? Number(v.sellingPrice)
+              : null,
           attributesJson: v.attributesJson,
         })),
         availableStock,
@@ -769,6 +782,14 @@ export class ProductsService {
 
     return {
       ...product,
+      variants: (product.variants || []).map((v: any) => ({
+        ...v,
+        priceAdjustment: this.getVariantPriceAdjustment(v.attributesJson),
+        sellingPrice:
+          v.sellingPrice !== null && v.sellingPrice !== undefined
+            ? Number(v.sellingPrice)
+            : null,
+      })),
       basePrice: Number(product.basePrice),
       sellingPrice: Number(product.sellingPrice),
       discountPrice: product.discountPrice ? Number(product.discountPrice) : null,
@@ -813,7 +834,15 @@ export class ProductsService {
         const available = Array.isArray(stock)
           ? stock.reduce((s, r) => s + Math.max(0, Number(r.physicalQty || 0) - Number(r.reservedQty || 0)), 0)
           : 0;
-        return { ...v, stockQuantity: available };
+        return {
+          ...v,
+          priceAdjustment: this.getVariantPriceAdjustment(v.attributesJson),
+          sellingPrice:
+            v.sellingPrice !== null && v.sellingPrice !== undefined
+              ? Number(v.sellingPrice)
+              : null,
+          stockQuantity: available,
+        };
       });
       const { basePrice: _bp, ...publicProduct } = product as any;
       return {
@@ -828,6 +857,14 @@ export class ProductsService {
 
     return {
       ...product,
+      variants: (product.variants || []).map((v: any) => ({
+        ...v,
+        priceAdjustment: this.getVariantPriceAdjustment(v.attributesJson),
+        sellingPrice:
+          v.sellingPrice !== null && v.sellingPrice !== undefined
+            ? Number(v.sellingPrice)
+            : null,
+      })),
       basePrice: Number(product.basePrice),
       sellingPrice: Number(product.sellingPrice),
       discountPrice: product.discountPrice ? Number(product.discountPrice) : null,
@@ -908,6 +945,14 @@ export class ProductsService {
       if (createProductDto.variants && createProductDto.variants.length > 0) {
         for (let i = 0; i < createProductDto.variants.length; i++) {
           const v = createProductDto.variants[i];
+          const adjRaw = Number(
+            v.priceAdjustment ?? (v.attributesJson as any)?.priceAdjustment ?? 0,
+          );
+          const adj = Number.isFinite(adjRaw) ? adjRaw : 0;
+          const mergedAttrs = {
+            ...(v.attributesJson || {}),
+            priceAdjustment: adj,
+          };
           const createdVariant = await tx.productVariant.create({
             data: {
               productId: product.id,
@@ -915,8 +960,8 @@ export class ProductsService {
               barcode: v.barcode || null,
               name: v.name,
               nameAr: v.nameAr || null,
-              attributesJson: v.attributesJson,
-              sellingPrice: v.sellingPrice ? toDecimal(v.sellingPrice) : null,
+              attributesJson: mergedAttrs,
+              sellingPrice: null,
               purchasePrice: v.purchasePrice ? toDecimal(v.purchasePrice) : null,
               imageUrl: v.imageUrl || null,
               sortOrder: i,
@@ -941,8 +986,8 @@ export class ProductsService {
             productId: product.id,
             sku: `${sku}-STD`,
             name: `${createProductDto.name} - Standard`,
-            attributesJson: { option: 'Standard' },
-            sellingPrice: toDecimal(createProductDto.sellingPrice),
+            attributesJson: { option: 'Standard', priceAdjustment: 0 },
+            sellingPrice: null,
             sortOrder: 0,
           },
         });
@@ -1124,6 +1169,101 @@ export class ProductsService {
             sortOrder: img.sortOrder ?? i,
           },
         });
+      }
+    }
+
+    if (Array.isArray(updateProductDto.variants)) {
+      const existingVariants = await this.prisma.productVariant.findMany({
+        where: { productId: id },
+        include: {
+          _count: { select: { orderItems: true, cartItems: true } },
+        },
+      });
+      const defaultWh =
+        (await this.prisma.warehouse.findFirst({
+          where: { isDefault: true, isActive: true, deletedAt: null },
+        })) ||
+        (await this.prisma.warehouse.findFirst({
+          where: { isActive: true, deletedAt: null },
+        }));
+
+      const keptIds = new Set<string>();
+      for (let i = 0; i < updateProductDto.variants.length; i++) {
+        const v = updateProductDto.variants[i];
+        const skuUpper = String(v.sku || '').trim().toUpperCase();
+        const match =
+          (v.id ? existingVariants.find((ev) => ev.id === v.id) : undefined) ||
+          existingVariants.find((ev) => ev.sku.toUpperCase() === skuUpper);
+
+        const adjRaw = Number(
+          v.priceAdjustment ?? (v.attributesJson as any)?.priceAdjustment ?? 0,
+        );
+        const adj = Number.isFinite(adjRaw) ? adjRaw : 0;
+        const mergedAttrs = {
+          ...(v.attributesJson || {}),
+          priceAdjustment: adj,
+        };
+
+        if (match) {
+          keptIds.add(match.id);
+          await this.prisma.productVariant.update({
+            where: { id: match.id },
+            data: {
+              sku: skuUpper || match.sku,
+              barcode: v.barcode || null,
+              name: v.name,
+              nameAr: v.nameAr || null,
+              attributesJson: mergedAttrs,
+              sellingPrice: null,
+              purchasePrice: v.purchasePrice ? toDecimal(v.purchasePrice) : undefined,
+              imageUrl: v.imageUrl || null,
+              isActive: true,
+              sortOrder: i,
+            },
+          });
+        } else {
+          const created = await this.prisma.productVariant.create({
+            data: {
+              productId: id,
+              sku: skuUpper || `${updated.sku}-${i + 1}`,
+              barcode: v.barcode || null,
+              name: v.name,
+              nameAr: v.nameAr || null,
+              attributesJson: mergedAttrs,
+              sellingPrice: null,
+              purchasePrice: v.purchasePrice ? toDecimal(v.purchasePrice) : null,
+              imageUrl: v.imageUrl || null,
+              isActive: true,
+              sortOrder: i,
+            },
+          });
+          keptIds.add(created.id);
+          if (defaultWh) {
+            await this.prisma.stock.create({
+              data: {
+                variantId: created.id,
+                warehouseId: defaultWh.id,
+                physicalQty: 0,
+                reservedQty: 0,
+                reorderPoint: 5,
+              },
+            });
+          }
+        }
+      }
+
+      for (const ev of existingVariants) {
+        if (!keptIds.has(ev.id)) {
+          if (ev._count.orderItems === 0 && ev._count.cartItems === 0) {
+            await this.prisma.stock.deleteMany({ where: { variantId: ev.id } });
+            await this.prisma.productVariant.delete({ where: { id: ev.id } });
+          } else {
+            await this.prisma.productVariant.update({
+              where: { id: ev.id },
+              data: { isActive: false },
+            });
+          }
+        }
       }
     }
 

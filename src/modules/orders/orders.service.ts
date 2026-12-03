@@ -153,11 +153,22 @@ export class OrdersService {
         );
       }
 
+      const baseSelling = Number(
+        variant.product.sellingPrice ?? variant.product.basePrice ?? 0,
+      );
+      const disc = variant.product.discountPrice
+        ? Number(variant.product.discountPrice)
+        : null;
+      const effectiveBase =
+        disc !== null && disc > 0 && disc < baseSelling ? disc : baseSelling;
+      const adjRaw = Number((variant.attributesJson as any)?.priceAdjustment || 0);
+      const adj = Number.isFinite(adjRaw) ? adjRaw : 0;
       const rawPrice =
-        variant.sellingPrice ??
-        variant.product.discountPrice ??
-        variant.product.sellingPrice ??
-        variant.product.basePrice;
+        variant.sellingPrice !== null &&
+        variant.sellingPrice !== undefined &&
+        Number(variant.sellingPrice) > 0
+          ? Number(variant.sellingPrice)
+          : Math.max(0, effectiveBase + adj);
       const unitPrice = new Decimal(rawPrice.toString());
       const lineTotal = unitPrice.times(itemInput.quantity);
       subtotal = subtotal.plus(lineTotal);

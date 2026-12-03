@@ -14,6 +14,11 @@ import { Type } from 'class-transformer';
 import { ProductStatus } from '@royal/shared-types';
 
 export class CreateVariantDto {
+  @ApiPropertyOptional({ example: 'cuid_variant_id' })
+  @IsString()
+  @IsOptional()
+  id?: string;
+
   @ApiProperty({ example: 'SKU-MARM-24-EM' })
   @IsString()
   @IsNotEmpty()
@@ -43,6 +48,11 @@ export class CreateVariantDto {
   @Min(0)
   @IsOptional()
   sellingPrice?: number;
+
+  @ApiPropertyOptional({ example: 0, description: 'Supplément prix variante (TND)' })
+  @IsNumber()
+  @IsOptional()
+  priceAdjustment?: number;
 
   @ApiPropertyOptional({ example: 95.0 })
   @IsNumber()
