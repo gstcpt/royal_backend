@@ -23,6 +23,7 @@ import { AssignPermissionsDto } from './dto/assign-permissions.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
+import { RootOnlyGuard } from '../../common/guards/root-only.guard';
 import { Permissions } from '../../common/decorators/permissions.decorator';
 
 @ApiTags('Roles')
@@ -50,6 +51,7 @@ export class RolesController {
   }
 
   @Post()
+  @UseGuards(RootOnlyGuard)
   @Permissions('roles.create')
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Création d’un rôle personnalisé' })
@@ -61,6 +63,7 @@ export class RolesController {
   }
 
   @Put(':id')
+  @UseGuards(RootOnlyGuard)
   @Permissions('roles.update')
   @ApiOperation({ summary: 'Mise à jour d’un rôle' })
   @ApiResponse({ status: 200, description: 'Rôle mis à jour' })
@@ -73,6 +76,7 @@ export class RolesController {
   }
 
   @Delete(':id')
+  @UseGuards(RootOnlyGuard)
   @Permissions('roles.delete')
   @ApiOperation({ summary: 'Suppression d’un rôle personnalisé' })
   @ApiResponse({ status: 200, description: 'Rôle supprimé' })
@@ -82,6 +86,7 @@ export class RolesController {
   }
 
   @Post(':id/permissions')
+  @UseGuards(RootOnlyGuard)
   @Permissions('roles.permissions.assign')
   @ApiOperation({ summary: 'Affectation des permissions à un rôle' })
   @ApiResponse({ status: 200, description: 'Permissions affectées avec succès' })

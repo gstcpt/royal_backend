@@ -88,6 +88,16 @@ export function verifyOrderProofToken(orderId: string, reference: string, token?
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+export function constantTimeStringEqual(expected: string, candidate: string): boolean {
+  const expectedBuffer = Buffer.from(String(expected), 'utf8');
+  const candidateBuffer = Buffer.from(String(candidate), 'utf8');
+  return (
+    expectedBuffer.length > 0 &&
+    expectedBuffer.length === candidateBuffer.length &&
+    crypto.timingSafeEqual(expectedBuffer, candidateBuffer)
+  );
+}
+
 /**
  * Guards outbound TCP/SMTP diagnostic probes against SSRF into loopback, link-local, or private metadata hosts.
  */

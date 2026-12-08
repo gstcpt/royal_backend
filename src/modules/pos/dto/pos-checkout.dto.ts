@@ -97,6 +97,11 @@ export class PosCheckoutDto {
   @IsOptional()
   fulfillmentMode?: 'IN_STORE_PICKUP' | 'PENDING_PICKUP' | 'DELIVERY';
 
+  @ApiPropertyOptional({ description: 'Code promo à revalider côté serveur' })
+  @IsString()
+  @IsOptional()
+  couponCode?: string;
+
   @ApiProperty({ type: [PosSaleItemDto] })
   @IsArray()
   @ValidateNested({ each: true })

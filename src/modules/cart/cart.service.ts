@@ -2,6 +2,8 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { PrismaService } from '../../database/prisma.service';
 import { AddToCartDto, UpdateCartItemDto } from './dto/cart.dto';
 import { Decimal } from '@prisma/client/runtime/library';
+import { calculateTaxInclusiveTotals } from '../../common/utils/tax-inclusive';
+import { resolveShippingPrice } from '../orders/shipping-pricing';
 
 @Injectable()
 export class CartService {
@@ -20,6 +22,19 @@ export class CartService {
               product: {
                 include: {
                   images: { where: { isPrimary: true }, take: 1 },
+                  variants: {
+                    where: { isActive: true },
+                    orderBy: { sortOrder: 'asc' as const },
+                    select: {
+                      id: true,
+                      sku: true,
+                      name: true,
+                      imageUrl: true,
+                      attributesJson: true,
+                      sellingPrice: true,
+                      stock: { select: { physicalQty: true, reservedQty: true } },
+                    },
+                  },
                 },
               },
               stock: true,
@@ -108,9 +123,18 @@ export class CartService {
       const variant = item.variant;
       const product = variant?.product;
 
-      // Determine price (sellingPrice on variant or product)
-      const priceVal = variant?.sellingPrice ?? product?.discountPrice ?? product?.sellingPrice ?? product?.basePrice ?? new Decimal(0);
-      const unitPrice = priceVal.toNumber();
+      const baseSelling = Number(product?.sellingPrice ?? product?.basePrice ?? 0);
+      const disc = product?.discountPrice ? Number(product.discountPrice) : null;
+      const effectiveBase =
+        disc !== null && disc > 0 && disc < baseSelling ? disc : baseSelling;
+      const adjRaw = Number((variant?.attributesJson as any)?.priceAdjustment || 0);
+      const adj = Number.isFinite(adjRaw) ? adjRaw : 0;
+      const unitPrice =
+        variant?.sellingPrice !== null &&
+        variant?.sellingPrice !== undefined &&
+        Number(variant.sellingPrice) > 0
+          ? Number(variant.sellingPrice)
+          : Math.max(0, effectiveBase + adj);
       const lineTotal = new Decimal(unitPrice).times(item.quantity).toNumber();
       subtotal = subtotal.plus(lineTotal);
 
@@ -118,6 +142,23 @@ export class CartService {
       const physicalTotal = variant?.stock?.reduce((acc, s) => acc + s.physicalQty, 0) ?? 0;
       const reservedTotal = variant?.stock?.reduce((acc, s) => acc + s.reservedQty, 0) ?? 0;
       const availableQty = Math.max(0, physicalTotal - reservedTotal);
+
+      const availableVariants = Array.isArray((product as any)?.variants)
+        ? (product as any).variants.map((av: any) => ({
+            id: av.id,
+            sku: av.sku,
+            name: av.name,
+            imageUrl: av.imageUrl || product?.images?.[0]?.url || null,
+            attributesJson: av.attributesJson || null,
+            stockQuantity: Array.isArray(av.stock)
+              ? av.stock.reduce(
+                  (s: number, st: any) =>
+                    s + Math.max(0, Number(st.physicalQty || 0) - Number(st.reservedQty || 0)),
+                  0,
+                )
+              : 0,
+          }))
+        : [];
 
       return {
         id: item.id,
@@ -127,8 +168,11 @@ export class CartService {
         variantName: variant?.name || null,
         sku: variant?.sku || '',
         barcode: variant?.barcode || null,
-        image: product?.images?.[0]?.url || null,
+        image: variant?.imageUrl || product?.images?.[0]?.url || null,
+        attributesJson: (variant?.attributesJson as any) || null,
+        availableVariants,
         unitPrice,
+        taxRate: Number(product?.taxRate ?? 0.19),
         quantity: item.quantity,
         lineTotal,
         availableQty,
@@ -141,10 +185,20 @@ export class CartService {
       where: { key: { in: ['shipping.free_threshold', 'shipping.standard_fee'] } },
     });
     const shipMap = new Map(shipSettings.map((s) => [s.key, Number(s.value)]));
-    const shippingThreshold = shipMap.get('shipping.free_threshold') ?? 150.0;
-    const standardShipping = shipMap.get('shipping.standard_fee') ?? 7.0;
-    const shippingAmount = subtotalNum >= shippingThreshold || subtotalNum === 0 ? 0 : standardShipping;
-    const taxAmount = Number((subtotalNum * 0.19).toFixed(3)); // 19% TVA standard
+    const shippingThreshold = shipMap.get('shipping.free_threshold') ?? 499.0;
+    const standardShipping = shipMap.get('shipping.standard_fee') ?? 8.0;
+    const shippingAmount = resolveShippingPrice({
+      subtotal: subtotalNum,
+      freeShippingThreshold: shippingThreshold,
+      standardShippingFee: standardShipping,
+      freeShippingCoupon: false,
+    });
+    const taxAmount = calculateTaxInclusiveTotals(
+      formattedItems.map((item) => ({
+        amountTtc: item.lineTotal,
+        taxRate: item.taxRate,
+      })),
+    ).taxAmount.toNumber();
     const totalAmount = Number((subtotalNum + shippingAmount).toFixed(3));
 
     return {
@@ -281,10 +335,43 @@ export class CartService {
       throw new NotFoundException('Article de panier introuvable.');
     }
 
-    await this.prisma.cartItem.update({
-      where: { id: itemId },
-      data: { quantity: dto.quantity },
-    });
+    if (dto.variantId && dto.variantId !== item.variantId) {
+      const targetVariant = await this.prisma.productVariant.findFirst({
+        where: { id: dto.variantId, productId: item.productId, isActive: true },
+        select: { id: true },
+      });
+      if (!targetVariant) {
+        throw new NotFoundException('Variante sélectionnée introuvable pour cet article.');
+      }
+
+      const existingTarget = await this.prisma.cartItem.findUnique({
+        where: {
+          cartId_productId_variantId: {
+            cartId: cart.id,
+            productId: item.productId,
+            variantId: dto.variantId,
+          },
+        },
+      });
+
+      if (existingTarget) {
+        await this.prisma.cartItem.update({
+          where: { id: existingTarget.id },
+          data: { quantity: existingTarget.quantity + dto.quantity },
+        });
+        await this.prisma.cartItem.delete({ where: { id: item.id } });
+      } else {
+        await this.prisma.cartItem.update({
+          where: { id: itemId },
+          data: { variantId: dto.variantId, quantity: dto.quantity },
+        });
+      }
+    } else {
+      await this.prisma.cartItem.update({
+        where: { id: itemId },
+        data: { quantity: dto.quantity },
+      });
+    }
 
     return this.getCart(sessionId, customerId);
   }

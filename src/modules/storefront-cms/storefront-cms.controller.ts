@@ -29,6 +29,7 @@ import {
   CreateProductReviewDto,
   CreateSupportMessageDto,
   FlouciInitDto,
+  FlouciVerifyDto,
   ModerateReviewDto,
   PreviewEmailTemplateDto,
   ReorderFaqDto,
@@ -937,15 +938,27 @@ export class StorefrontCmsController {
   }
 
   @Public()
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
+  @Post('payments/flouci/verify')
+  @ApiOperation({ summary: 'Vérifier côté serveur un paiement Flouci avant de le confirmer' })
+  verifyFlouciPayment(@Body() dto: FlouciVerifyDto) {
+    return this.service.verifyFlouciPayment(dto);
+  }
+
+  @Public()
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Post('webhooks/carrier/:carrierCode')
   @ApiOperation({ summary: 'Webhook transporteur tunisien (Aramex, First Delivery, Intigo)' })
   receiveCarrierWebhook(
     @Param('carrierCode') carrierCode: string,
-    @Body() dto: CarrierWebhookDto,
     @Req() req: any,
   ) {
-    const headerSecret = req.headers?.['x-webhook-secret'] || req.headers?.['x-api-key'];
-    return this.service.processCarrierWebhook(carrierCode, dto, String(headerSecret || ''), false);
+    return this.service.processCarrierWebhook(
+      carrierCode,
+      req.body || {},
+      false,
+      { rawBody: req.rawBody, headers: req.headers || {} },
+    );
   }
 
   @Post('webhooks/carrier-test/:carrierCode')
@@ -953,7 +966,7 @@ export class StorefrontCmsController {
   @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
   @Permissions('orders:update')
   testCarrierWebhook(@Param('carrierCode') carrierCode: string, @Body() dto: CarrierWebhookDto) {
-    return this.service.processCarrierWebhook(carrierCode, dto, undefined, true);
+    return this.service.processCarrierWebhook(carrierCode, { ...dto }, true);
   }
 
   @Post('orders/:id/send-delivery-documents')
@@ -1066,6 +1079,28 @@ export class StorefrontCmsController {
       userAgent: String(req?.headers?.['user-agent'] || ''),
       refererUrl: String(req?.headers?.referer || ''),
     });
+  }
+
+  @Public()
+  @Get('public-growth-experiences')
+  @ApiOperation({ summary: 'Configuration publique des modules Croissance, Pop-up Accueil et Consentement Cookies' })
+  getPublicGrowthExperiences() {
+    return this.service.getPublicGrowthExperiences();
+  }
+
+  @Public()
+  @Get('public-forms-config')
+  @ApiOperation({ summary: 'Configuration publique dynamique des champs de formulaires storefront' })
+  getPublicFormsConfig() {
+    return this.service.getPublicFormsConfig();
+  }
+
+  @Public()
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
+  @Post('public-consent-log')
+  @ApiOperation({ summary: 'Enregistrer le choix de consentement cookies et télémétrie visiteur' })
+  logVisitorConsent(@Body() body: Record<string, any>, @Req() req?: any) {
+    return this.service.logVisitorConsent(body || {}, String(req?.headers?.['user-agent'] || ''));
   }
 
   @Post('stock-lifecycle/apply')

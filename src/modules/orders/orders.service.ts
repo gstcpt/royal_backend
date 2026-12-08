@@ -26,6 +26,7 @@ import {
   StockTransferStatus,
 } from "@prisma/client";
 import { Decimal } from "@prisma/client/runtime/library";
+import { calculateTaxInclusiveTotals } from "../../common/utils/tax-inclusive";
 
 @Injectable()
 export class OrdersService {
@@ -181,7 +182,7 @@ export class OrdersService {
         sku: variant.sku,
         imageUrl: variant.product.images[0]?.url || null,
         unitPrice,
-        taxRate: new Decimal(0.19), // 19% TVA standard
+        taxRate: new Decimal(variant.product.taxRate ?? 0.19),
         quantity: itemInput.quantity,
         totalPrice: lineTotal,
       });
@@ -266,36 +267,30 @@ export class OrdersService {
       const activeQuotes = quoteRes.quotes.filter(
         (q) => q.available && q.feeTnd !== null,
       );
-      selectedQuote =
-        (dto.deliveryCompanyId
-          ? activeQuotes.find((q) => q.companyId === dto.deliveryCompanyId)
-          : null) || activeQuotes[0];
-
-      if (isFreeShippingCoupon) {
-        shippingAmount = new Decimal(0);
-      } else if (selectedQuote && selectedQuote.feeTnd !== null) {
-        shippingAmount = new Decimal(selectedQuote.feeTnd);
-      } else {
-        const shipSettings = await this.prisma.settings.findMany({
-          where: {
-            key: { in: ["shipping.free_threshold", "shipping.standard_fee"] },
-          },
-        });
-        const shipMap = new Map(
-          shipSettings.map((s) => [s.key, Number(s.value)]),
+      if (!dto.deliveryCompanyId) {
+        throw new BadRequestException(
+          "Veuillez sélectionner une société de livraison active.",
         );
-        const shippingThreshold =
-          shipMap.get("shipping.free_threshold") ?? 150.0;
-        const standardShipping = shipMap.get("shipping.standard_fee") ?? 7.0;
-        shippingAmount = subtotalAfterDiscount.greaterThanOrEqualTo(
-          shippingThreshold,
-        )
-          ? new Decimal(0)
-          : new Decimal(standardShipping);
       }
+      selectedQuote = activeQuotes.find(
+        (q) => q.companyId === dto.deliveryCompanyId,
+      );
+      if (!selectedQuote) {
+        throw new BadRequestException(
+          "La société de livraison sélectionnée ne propose pas de tarif pour cette adresse.",
+        );
+      }
+
+      shippingAmount = new Decimal(selectedQuote.feeTnd);
     }
 
-    const taxAmount = subtotalAfterDiscount.times(0.19);
+    const taxAmount = calculateTaxInclusiveTotals(
+      itemsToSnapshot.map((item) => ({
+        amountTtc: item.totalPrice,
+        taxRate: item.taxRate,
+      })),
+      discountAmount,
+    ).taxAmount;
     const totalAmount = subtotalAfterDiscount.plus(shippingAmount);
 
     // 5. Generate human-readable reference from System Prefix rules (CMD)
@@ -484,7 +479,7 @@ export class OrdersService {
             dto.shippingAddress) as any,
           deliveryMethodId: isShowroomPickup
             ? `SHOWROOM_PICKUP:${pickupShowroom?.code || ""}`
-            : selectedQuote?.code || dto.deliveryMethod || "STANDARD_HOME",
+            : selectedQuote.code,
           fulfillmentType: isShowroomPickup ? "SHOWROOM_PICKUP" : "DELIVERY",
           deliveryCompanyId: isShowroomPickup
             ? null
@@ -670,6 +665,7 @@ export class OrdersService {
     });
 
     void (async () => {
+      if (dto.marketingConsent !== true) return;
       try {
         const [pixSetting, cust] = await Promise.all([
           this.prisma.settings.findUnique({ where: { key: "sys.marketingPixels" } }),

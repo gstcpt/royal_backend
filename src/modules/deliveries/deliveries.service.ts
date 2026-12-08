@@ -1,5 +1,5 @@
 import { Injectable, BadRequestException, NotFoundException, OnModuleInit, Logger } from '@nestjs/common';
-import { DeliveryCalculationMethod } from '@prisma/client';
+import { DeliveryCalculationMethod, Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import {
   CalculateDeliveryQuoteDto,
@@ -175,6 +175,11 @@ export class DeliveriesService implements OnModuleInit {
       dto.fixedPrice !== undefined ? Math.max(0, Number(dto.fixedPrice)) : Number(existing.fixedPrice);
 
     const updated = await this.prisma.$transaction(async (tx) => {
+      if (dto.isActive === false) {
+        await this.lockActiveDeliveryCompanySet(tx);
+        await this.ensureAnotherActiveDeliveryCompany(tx, id);
+      }
+
       await tx.deliveryCompany.update({
         where: { id },
         data: {
@@ -247,31 +252,39 @@ export class DeliveriesService implements OnModuleInit {
   }
 
   async toggleCompanyActive(id: string) {
-    const existing = await this.prisma.deliveryCompany.findUnique({ where: { id } });
-    if (!existing) throw new NotFoundException('Société introuvable.');
-    const updated = await this.prisma.deliveryCompany.update({
-      where: { id },
-      data: { isActive: !existing.isActive },
-      include: { pricingMethods: true, _count: { select: { deliveries: true, orders: true } } },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await this.lockActiveDeliveryCompanySet(tx);
+      const existing = await tx.deliveryCompany.findUnique({ where: { id } });
+      if (!existing) throw new NotFoundException('Société introuvable.');
+      if (existing.isActive) await this.ensureAnotherActiveDeliveryCompany(tx, id);
+      return tx.deliveryCompany.update({
+        where: { id },
+        data: { isActive: !existing.isActive },
+        include: { pricingMethods: true, _count: { select: { deliveries: true, orders: true } } },
+      });
     });
     return this.serializeCompany(updated);
   }
 
   async deleteCompany(id: string) {
-    const existing = await this.prisma.deliveryCompany.findUnique({
-      where: { id },
-      include: { _count: { select: { orders: true, deliveries: true } } },
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockActiveDeliveryCompanySet(tx);
+      const existing = await tx.deliveryCompany.findUnique({
+        where: { id },
+        include: { _count: { select: { orders: true, deliveries: true } } },
+      });
+      if (!existing) throw new NotFoundException('Société introuvable.');
+      if (existing.isActive) await this.ensureAnotherActiveDeliveryCompany(tx, id);
+      if (existing._count.orders > 0 || existing._count.deliveries > 0) {
+        await tx.deliveryCompany.update({ where: { id }, data: { isActive: false } });
+        return {
+          deactivatedOnly: true,
+          message: 'Société désactivée (déjà associée à des commandes/expéditions existantes).',
+        };
+      }
+      await tx.deliveryCompany.delete({ where: { id } });
+      return { deleted: true, id };
     });
-    if (!existing) throw new NotFoundException('Société introuvable.');
-    if (existing._count.orders > 0 || existing._count.deliveries > 0) {
-      await this.prisma.deliveryCompany.update({ where: { id }, data: { isActive: false } });
-      return {
-        deactivatedOnly: true,
-        message: 'Société désactivée (déjà associée à des commandes/expéditions existantes).',
-      };
-    }
-    await this.prisma.deliveryCompany.delete({ where: { id } });
-    return { deleted: true, id };
   }
 
   async resolveCartTotalWeightKg(
@@ -597,6 +610,28 @@ export class DeliveriesService implements OnModuleInit {
         brackets: [],
       },
     ];
+  }
+
+  private async lockActiveDeliveryCompanySet(tx: Prisma.TransactionClient) {
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext('royal.delivery-company-active-invariant'))`;
+  }
+
+  private async ensureAnotherActiveDeliveryCompany(
+    tx: Prisma.TransactionClient,
+    companyId: string,
+  ) {
+    const company = await tx.deliveryCompany.findUnique({
+      where: { id: companyId },
+      select: { isActive: true },
+    });
+    if (!company?.isActive) return;
+
+    const activeCount = await tx.deliveryCompany.count({ where: { isActive: true } });
+    if (activeCount <= 1) {
+      throw new BadRequestException(
+        'Au moins une société de livraison doit rester active.',
+      );
+    }
   }
 
   private serializeCompany(company: any) {

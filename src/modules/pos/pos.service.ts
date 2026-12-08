@@ -13,12 +13,16 @@ import { PosCheckoutDto, PosPaymentMethod } from './dto/pos-checkout.dto';
 import { CashMovementType, OrderChannel, OrderStatus, StockMovementType } from '@prisma/client';
 import { Decimal } from 'decimal.js';
 import { generateOrderProofToken } from '../../common/utils/security.util';
+import { CouponsService } from '../coupons/coupons.service';
+import { resolvePosUnitPrice } from './pos-pricing';
+import { calculateTaxInclusiveTotals } from '../../common/utils/tax-inclusive';
 
 @Injectable()
 export class PosService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly inventoryService: InventoryService,
+    private readonly couponsService: CouponsService,
   ) {}
 
   // 1. Points of Sale (POS)
@@ -522,12 +526,9 @@ export class PosService {
         throw new NotFoundException(`Variante de produit introuvable : ${item.variantId}`);
       }
 
-      const unitPrice = new Decimal(item.unitPrice);
-      const discount = new Decimal(item.discount || 0);
-      const lineTotal = unitPrice.times(item.quantity).minus(discount);
-
+      const unitPrice = resolvePosUnitPrice(variant);
+      const lineTotal = unitPrice.times(item.quantity);
       totalGross = totalGross.plus(unitPrice.times(item.quantity));
-      totalDiscount = totalDiscount.plus(discount);
 
       itemsDetails.push({
         productId: variant.productId,
@@ -539,13 +540,47 @@ export class PosService {
         name: `${variant.product.name} — ${variant.name}`,
         quantity: item.quantity,
         unitPrice: unitPrice.toNumber(),
-        discount: discount.toNumber(),
-        taxRate: Number(variant.product.taxRate || 0.19),
+        discount: 0,
+        taxRate: Number(variant.product.taxRate ?? 0.19),
         lineTotal: lineTotal.toNumber(),
       });
     }
 
+    let appliedCoupon: {
+      id: string;
+      code: string;
+      type: string;
+      usageLimit?: number | null;
+      perUserLimit?: number | null;
+      minOrderAmount?: Decimal | null;
+      startsAt?: Date | null;
+      expiresAt?: Date | null;
+    } | null = null;
+    if (dto.couponCode?.trim()) {
+      const couponResult = await this.couponsService.validate({
+        code: dto.couponCode,
+        orderAmount: totalGross.toNumber(),
+        customerId: dto.customerId,
+        customerEmail: dto.customerEmail?.trim().toLowerCase(),
+        items: itemsDetails.map((item) => ({
+          productId: item.productId,
+          variantId: item.variantId,
+          quantity: item.quantity,
+          unitPrice: item.unitPrice,
+        })),
+      });
+      appliedCoupon = couponResult.coupon;
+      totalDiscount = new Decimal(couponResult.discountAmount);
+    }
+
     const netPayable = totalGross.minus(totalDiscount);
+    const taxTotals = calculateTaxInclusiveTotals(
+      itemsDetails.map((item) => ({
+        amountTtc: item.lineTotal,
+        taxRate: item.taxRate,
+      })),
+      totalDiscount,
+    );
 
     // 3. Verify payment amounts
     let totalPaid = new Decimal(0);
@@ -597,37 +632,92 @@ export class PosService {
             },
           });
 
-          if (!stock) {
-            stock = await tx.stock.findFirst({
+          if (!stock || stock.physicalQty - stock.reservedQty < item.quantity) {
+            const alternateStocks = await tx.stock.findMany({
               where: {
                 variantId: item.variantId,
                 physicalQty: { gte: item.quantity },
+                ...(stock ? { id: { not: stock.id } } : {}),
               },
               orderBy: { physicalQty: 'desc' },
             });
+            stock = alternateStocks.find(
+              (candidate) =>
+                candidate.physicalQty - candidate.reservedQty >= item.quantity,
+            ) || null;
           }
 
-          if (stock && stock.physicalQty - stock.reservedQty >= item.quantity) {
-            const before = stock.physicalQty;
-            const after = before - item.quantity;
-            await tx.stockMovement.create({
-              data: {
-                stockId: stock.id,
-                type: StockMovementType.SALE_OUT,
-                quantityDelta: -item.quantity,
-                quantityBefore: before,
-                quantityAfter: after,
-                referenceType: 'POS_SALE',
-                referenceId: receiptNumber,
-                reason: `Vente POS ${pos.name} (${receiptNumber})`,
-                performedBy: cashierLabel,
-              },
-            });
-            await tx.stock.update({
-              where: { id: stock.id },
-              data: { physicalQty: after },
-            });
+          if (!stock || stock.physicalQty - stock.reservedQty < item.quantity) {
+            throw new BadRequestException(
+              `Stock insuffisant pour l’article ${item.variantId}. La vente n’a pas été enregistrée.`,
+            );
           }
+
+          const before = stock.physicalQty;
+          const after = before - item.quantity;
+          const stockUpdate = await tx.stock.updateMany({
+            where: {
+              id: stock.id,
+              physicalQty: before,
+              reservedQty: stock.reservedQty,
+            },
+            data: { physicalQty: after },
+          });
+          if (stockUpdate.count !== 1) {
+            throw new ConflictException(
+              `Le stock de l’article ${item.variantId} a changé. Veuillez réessayer la vente.`,
+            );
+          }
+          await tx.stockMovement.create({
+            data: {
+              stockId: stock.id,
+              type: StockMovementType.SALE_OUT,
+              quantityDelta: -item.quantity,
+              quantityBefore: before,
+              quantityAfter: after,
+              referenceType: 'POS_SALE',
+              referenceId: receiptNumber,
+              reason: `Vente POS ${pos.name} (${receiptNumber})`,
+              performedBy: cashierLabel,
+            },
+          });
+        }
+      }
+
+      if (appliedCoupon) {
+        const coupon = await tx.coupon.findUnique({
+          where: { id: appliedCoupon.id },
+        });
+        const now = new Date();
+        if (
+          !coupon ||
+          !coupon.isActive ||
+          (coupon.startsAt && coupon.startsAt > now) ||
+          (coupon.expiresAt && coupon.expiresAt < now) ||
+          (coupon.usageLimit !== null && coupon.usageCount >= coupon.usageLimit)
+        ) {
+          throw new ConflictException(
+            'Ce code promo vient d’expirer ou d’atteindre sa limite d’utilisation. Veuillez réessayer.',
+          );
+        }
+        if (dto.customerId && coupon.perUserLimit) {
+          const usageCount = await tx.couponUsage.count({
+            where: { couponId: coupon.id, customerId: dto.customerId },
+          });
+          if (usageCount >= coupon.perUserLimit) {
+            throw new BadRequestException(
+              'Ce client a déjà utilisé ce code promo le nombre maximum de fois autorisé.',
+            );
+          }
+        }
+        const couponUpdate = await tx.coupon.updateMany({
+          where: { id: coupon.id, usageCount: coupon.usageCount, isActive: true },
+          data: { usageCount: { increment: 1 } },
+        });
+        if (couponUpdate.count !== 1) {
+          throw new ConflictException(
+            'Ce code promo vient d’être utilisé. Veuillez réessayer.',
+          );
         }
       }
 
@@ -643,8 +733,8 @@ export class PosService {
         });
       }
 
-      const taxAmount = netPayable.times(0.19);
-      const subtotalHT = netPayable.minus(taxAmount);
+      const taxAmount = taxTotals.taxAmount;
+      const subtotalHT = taxTotals.subtotalHT;
 
       const order = await tx.order.create({
         data: {
@@ -673,6 +763,9 @@ export class PosService {
           taxAmount,
           shippingAmount: new Decimal(0),
           totalAmount: netPayable,
+          couponId: appliedCoupon?.id || null,
+          couponCode: appliedCoupon?.code || null,
+          couponDiscount: appliedCoupon ? totalDiscount : null,
           shippingAddressJson: dto.deliveryAddress
             ? ({ address: dto.deliveryAddress, source: 'POS_DELIVERY' } as any)
             : ({ showroom: pos.name, city: pos.address || 'Mahdia' } as any),
@@ -704,6 +797,16 @@ export class PosService {
           },
         },
       });
+
+      if (appliedCoupon) {
+        await tx.couponUsage.create({
+          data: {
+            couponId: appliedCoupon.id,
+            orderId: order.id,
+            customerId: dto.customerId || null,
+          },
+        });
+      }
 
       return order;
     });
@@ -764,7 +867,7 @@ export class PosService {
       totals: {
         gross: totalGross.toNumber(),
         discount: totalDiscount.toNumber(),
-        vatAmount: netPayable.times(0.19).toNumber(),
+        vatAmount: taxTotals.taxAmount.toNumber(),
         netPayable: netPayable.toNumber(),
       },
       payments: dto.payments.map((p) => ({

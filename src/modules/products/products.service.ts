@@ -11,6 +11,7 @@ import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { QueryProductsDto } from './dto/query-products.dto';
 import { StorefrontQueryDto } from './dto/storefront-query.dto';
+import { escapeCsvCell } from './csv-escape';
 import { generateSlug, toDecimal } from '@royal/shared-utils';
 import { ProductStatus } from '@royal/shared-types';
 
@@ -90,6 +91,7 @@ export class ProductsService {
               id: true,
               sku: true,
               name: true,
+              imageUrl: true,
               sellingPrice: true,
               attributesJson: true,
               stock: { select: { warehouseId: true, physicalQty: true, reservedQty: true } },
@@ -158,6 +160,11 @@ export class ProductsService {
         primaryImage: p.images[0]?.url || '/images/products/placeholder.jpg',
         variants: p.variants.map((v) => ({
           ...v,
+          imageUrl: (v as any).imageUrl || null,
+          stockQuantity: (v.stock || []).reduce(
+            (s, st) => s + Math.max(0, Number(st.physicalQty || 0) - Number(st.reservedQty || 0)),
+            0,
+          ),
           priceAdjustment: this.getVariantPriceAdjustment(v.attributesJson),
           sellingPrice:
             v.sellingPrice !== null && v.sellingPrice !== undefined
@@ -206,6 +213,7 @@ export class ProductsService {
       sortBy,
       collection = 'all',
     } = query;
+    const compact = query.compact === 'true';
 
     const activeCatSlugs = (category || categorySlug || '')
       .split(',')
@@ -269,14 +277,35 @@ export class ProductsService {
     }
 
     if (search) {
-      andFilters.push({
-        OR: [
-          { name: { contains: search, mode: 'insensitive' } },
-          { sku: { contains: search, mode: 'insensitive' } },
-          { shortDescription: { contains: search, mode: 'insensitive' } },
-          { description: { contains: search, mode: 'insensitive' } },
-        ],
-      });
+      const tokens = search
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 5);
+      for (const token of tokens) {
+        andFilters.push({
+          OR: [
+            { name: { contains: token, mode: 'insensitive' } },
+            { nameAr: { contains: token, mode: 'insensitive' } },
+            { sku: { contains: token, mode: 'insensitive' } },
+            { shortDescription: { contains: token, mode: 'insensitive' } },
+            { description: { contains: token, mode: 'insensitive' } },
+            { brand: { name: { contains: token, mode: 'insensitive' } } },
+            { category: { name: { contains: token, mode: 'insensitive' } } },
+            {
+              variants: {
+                some: {
+                  isActive: true,
+                  OR: [
+                    { sku: { contains: token, mode: 'insensitive' } },
+                    { name: { contains: token, mode: 'insensitive' } },
+                  ],
+                },
+              },
+            },
+          ],
+        });
+      }
     }
 
     if (collection === 'featured') {
@@ -366,13 +395,17 @@ export class ProductsService {
           brand: { select: { id: true, name: true, slug: true } },
           images: {
             orderBy: [{ isPrimary: 'desc' }, { sortOrder: 'asc' }],
+            ...(compact ? { take: 1 } : {}),
             select: { url: true, alt: true, isPrimary: true },
           },
           variants: {
+            where: { isActive: true },
+            orderBy: { sortOrder: 'asc' },
             select: {
               id: true,
               sku: true,
               name: true,
+              imageUrl: true,
               sellingPrice: true,
               attributesJson: true,
               stock: { select: { warehouseId: true, physicalQty: true, reservedQty: true } },
@@ -390,12 +423,18 @@ export class ProductsService {
     ]);
 
     const nowMs = Date.now();
+    const normalizeListImage = (url: string | null | undefined) => {
+      if (!url) return null;
+      return compact && /^data:image\//i.test(url) ? null : url;
+    };
     const formatted = products.map((p) => {
       const primaryImage =
-        p.images.find((img) => img.isPrimary)?.url ||
-        p.images[0]?.url ||
+        normalizeListImage(p.images.find((img) => img.isPrimary)?.url) ||
+        normalizeListImage(p.images[0]?.url) ||
         '/images/products/placeholder.jpg';
-      const gallery = p.images.map((img) => img.url);
+      const gallery = p.images
+        .map((img) => normalizeListImage(img.url))
+        .filter((url): url is string => Boolean(url));
 
       const discountPercent =
         p.discountPrice && Number(p.discountPrice) < Number(p.sellingPrice)
@@ -453,6 +492,11 @@ export class ProductsService {
           id: v.id,
           sku: v.sku,
           name: v.name,
+          imageUrl: normalizeListImage((v as any).imageUrl),
+          stockQuantity: (v.stock || []).reduce(
+            (s, st) => s + Math.max(0, Number(st.physicalQty || 0) - Number(st.reservedQty || 0)),
+            0,
+          ),
           priceAdjustment: this.getVariantPriceAdjustment(v.attributesJson),
           sellingPrice:
             v.sellingPrice !== null && v.sellingPrice !== undefined
@@ -784,6 +828,14 @@ export class ProductsService {
       ...product,
       variants: (product.variants || []).map((v: any) => ({
         ...v,
+        imageUrl: v.imageUrl || null,
+        stockQuantity: Array.isArray(v.stock)
+          ? v.stock.reduce(
+              (s: number, r: any) =>
+                s + Math.max(0, Number(r.physicalQty || 0) - Number(r.reservedQty || 0)),
+              0,
+            )
+          : 0,
         priceAdjustment: this.getVariantPriceAdjustment(v.attributesJson),
         sellingPrice:
           v.sellingPrice !== null && v.sellingPrice !== undefined
@@ -859,6 +911,14 @@ export class ProductsService {
       ...product,
       variants: (product.variants || []).map((v: any) => ({
         ...v,
+        imageUrl: v.imageUrl || null,
+        stockQuantity: Array.isArray(v.stock)
+          ? v.stock.reduce(
+              (s: number, r: any) =>
+                s + Math.max(0, Number(r.physicalQty || 0) - Number(r.reservedQty || 0)),
+              0,
+            )
+          : 0,
         priceAdjustment: this.getVariantPriceAdjustment(v.attributesJson),
         sellingPrice:
           v.sellingPrice !== null && v.sellingPrice !== undefined
@@ -1385,14 +1445,6 @@ export class ProductsService {
       orderBy: { createdAt: 'desc' },
     });
 
-    const csvEscape = (val: unknown): string => {
-      const s = String(val ?? '').replace(/\r?\n|\r/g, ' ').trim();
-      if (/[",]/.test(s)) {
-        return `"${s.replace(/"/g, '""')}"`;
-      }
-      return s;
-    };
-
     const stripHtml = (val: unknown): string =>
       String(val ?? '')
         .replace(/<[^>]*>/g, ' ')
@@ -1441,18 +1493,18 @@ export class ProductsService {
 
       rows.push(
         [
-          csvEscape(p.id),
-          csvEscape(String(p.name || '').slice(0, 150)),
-          csvEscape(desc),
-          csvEscape(totalStock > 0 ? 'in stock' : 'out of stock'),
+          escapeCsvCell(p.id),
+          escapeCsvCell(String(p.name || '').slice(0, 150)),
+          escapeCsvCell(desc),
+          escapeCsvCell(totalStock > 0 ? 'in stock' : 'out of stock'),
           'new',
-          csvEscape(`${basePrice.toFixed(3)} ${currency}`),
-          hasPromo ? csvEscape(`${promoPrice.toFixed(3)} ${currency}`) : '',
-          csvEscape(`${baseOrigin}/articles/${p.slug}`),
-          csvEscape(imageLink),
-          csvEscape(p.brand?.name || 'Royal'),
-          csvEscape(p.category?.name || defaultCategory),
-          csvEscape(p.sku || ''),
+          escapeCsvCell(`${basePrice.toFixed(3)} ${currency}`),
+          hasPromo ? escapeCsvCell(`${promoPrice.toFixed(3)} ${currency}`) : '',
+          escapeCsvCell(`${baseOrigin}/articles/${p.slug}`),
+          escapeCsvCell(imageLink),
+          escapeCsvCell(p.brand?.name || 'Royal'),
+          escapeCsvCell(p.category?.name || defaultCategory),
+          escapeCsvCell(p.sku || ''),
         ].join(','),
       );
     }

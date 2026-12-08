@@ -194,7 +194,69 @@ export class CouponsService {
       throw new BadRequestException(`Ce code promo a atteint sa limite maximale d'utilisations.`);
     }
 
-    const orderAmount = new Decimal(dto.orderAmount);
+    const cartItems = dto.items || [];
+    if (cartItems.length === 0) {
+      throw new BadRequestException(
+        'Les articles du panier sont requis pour vérifier ce code promo.',
+      );
+    }
+
+    const variantIds = cartItems.map((item) => item.variantId).filter(Boolean) as string[];
+    const productIds = cartItems.map((item) => item.productId).filter(Boolean) as string[];
+    const productSelect = {
+      id: true,
+      sku: true,
+      name: true,
+      categoryId: true,
+      brandId: true,
+      sellingPrice: true,
+      discountPrice: true,
+      category: { select: { id: true, slug: true, parentId: true } },
+      brand: { select: { id: true, slug: true, name: true } },
+    } as const;
+    const variants = variantIds.length
+      ? await this.prisma.productVariant.findMany({
+          where: { id: { in: variantIds } },
+          select: {
+            id: true,
+            productId: true,
+            sellingPrice: true,
+            product: { select: productSelect },
+          },
+        })
+      : [];
+    const productsById = productIds.length
+      ? await this.prisma.product.findMany({
+          where: { id: { in: productIds } },
+          select: productSelect,
+        })
+      : [];
+
+    const variantMap = new Map(variants.map((variant) => [variant.id, variant]));
+    const productMap = new Map(productsById.map((product) => [product.id, product]));
+    const verifiedItems = cartItems.map((item) => {
+      const variant = item.variantId ? variantMap.get(item.variantId) : undefined;
+      const product = variant?.product || (item.productId ? productMap.get(item.productId) : undefined);
+      if (!product) {
+        throw new BadRequestException('Un ou plusieurs articles du panier sont indisponibles.');
+      }
+
+      const rawPrice = variant?.sellingPrice ?? product.discountPrice ?? product.sellingPrice;
+      if (rawPrice === null || rawPrice === undefined) {
+        throw new BadRequestException('Le prix d’un article du panier est indisponible.');
+      }
+      const unitPrice = new Decimal(rawPrice);
+      if (!unitPrice.isFinite() || unitPrice.isNegative()) {
+        throw new BadRequestException('Le prix d’un article du panier est invalide.');
+      }
+
+      return { item, product, unitPrice };
+    });
+
+    const orderAmount = verifiedItems.reduce(
+      (total, { item, unitPrice }) => total.plus(unitPrice.times(item.quantity)),
+      new Decimal(0),
+    );
     if (coupon.minOrderAmount && orderAmount.lessThan(coupon.minOrderAmount)) {
       throw new BadRequestException(
         `Le montant minimum de commande pour appliquer ce coupon est de ${coupon.minOrderAmount.toNumber()} TND.`,
@@ -209,98 +271,32 @@ export class CouponsService {
     let eligibleAmount = orderAmount;
 
     if (['ARTICLE', 'QUANTITY', 'CATEGORY', 'BRAND'].includes(targetType) && targetIds.length > 0) {
-      const cartItems = dto.items || [];
-      if (cartItems.length === 0) {
-        throw new BadRequestException(
-          `Ce code promo est réservé à des articles spécifiques. Veuillez vérifier votre panier.`,
-        );
-      }
-
-      const variantIds = cartItems.map((i) => i.variantId).filter(Boolean) as string[];
-      const productIds = cartItems.map((i) => i.productId).filter(Boolean) as string[];
-
-      const variants = variantIds.length
-        ? await this.prisma.productVariant.findMany({
-            where: { id: { in: variantIds } },
-            select: {
-              id: true,
-              productId: true,
-              sellingPrice: true,
-              product: {
-                select: {
-                  id: true,
-                  sku: true,
-                  name: true,
-                  categoryId: true,
-                  brandId: true,
-                  sellingPrice: true,
-                  discountPrice: true,
-                  category: { select: { id: true, slug: true, parentId: true } },
-                  brand: { select: { id: true, slug: true, name: true } },
-                },
-              },
-            },
-          })
-        : [];
-
-      const productsById = productIds.length
-        ? await this.prisma.product.findMany({
-            where: { id: { in: productIds } },
-            select: {
-              id: true,
-              sku: true,
-              name: true,
-              categoryId: true,
-              brandId: true,
-              sellingPrice: true,
-              discountPrice: true,
-              category: { select: { id: true, slug: true, parentId: true } },
-              brand: { select: { id: true, slug: true, name: true } },
-            },
-          })
-        : [];
-
-      const variantMap = new Map(variants.map((v) => [v.id, v]));
-      const prodMap = new Map(productsById.map((p) => [p.id, p]));
-      const lowerTargets = targetIds.map((t) => t.toLowerCase());
-
+      const lowerTargets = targetIds.map((target) => target.toLowerCase());
       let matchedQty = 0;
       let matchedSum = new Decimal(0);
 
-      for (const item of cartItems) {
-        const vRec = item.variantId ? variantMap.get(item.variantId) : undefined;
-        const prod = vRec?.product || (item.productId ? prodMap.get(item.productId) : undefined);
-        if (!prod) continue;
-
+      for (const { item, product, unitPrice } of verifiedItems) {
         let isMatch = false;
         if (targetType === 'ARTICLE' || targetType === 'QUANTITY') {
           isMatch =
-            lowerTargets.includes(prod.id.toLowerCase()) ||
-            lowerTargets.includes(prod.sku.toLowerCase()) ||
-            lowerTargets.includes(prod.name.toLowerCase());
+            lowerTargets.includes(product.id.toLowerCase()) ||
+            lowerTargets.includes(product.sku.toLowerCase()) ||
+            lowerTargets.includes(product.name.toLowerCase());
         } else if (targetType === 'CATEGORY') {
           isMatch =
-            lowerTargets.includes(prod.categoryId.toLowerCase()) ||
-            (prod.category?.slug ? lowerTargets.includes(prod.category.slug.toLowerCase()) : false) ||
-            (prod.category?.parentId ? lowerTargets.includes(prod.category.parentId.toLowerCase()) : false);
+            lowerTargets.includes(product.categoryId.toLowerCase()) ||
+            (product.category?.slug ? lowerTargets.includes(product.category.slug.toLowerCase()) : false) ||
+            (product.category?.parentId ? lowerTargets.includes(product.category.parentId.toLowerCase()) : false);
         } else if (targetType === 'BRAND') {
           isMatch =
-            (prod.brandId ? lowerTargets.includes(prod.brandId.toLowerCase()) : false) ||
-            (prod.brand?.slug ? lowerTargets.includes(prod.brand.slug.toLowerCase()) : false) ||
-            (prod.brand?.name ? lowerTargets.includes(prod.brand.name.toLowerCase()) : false);
+            (product.brandId ? lowerTargets.includes(product.brandId.toLowerCase()) : false) ||
+            (product.brand?.slug ? lowerTargets.includes(product.brand.slug.toLowerCase()) : false) ||
+            (product.brand?.name ? lowerTargets.includes(product.brand.name.toLowerCase()) : false);
         }
 
         if (isMatch) {
           matchedQty += item.quantity;
-          const unitP =
-            item.unitPrice !== undefined
-              ? new Decimal(item.unitPrice)
-              : new Decimal(
-                  Number(
-                    vRec?.sellingPrice ?? prod.discountPrice ?? prod.sellingPrice ?? 0,
-                  ),
-                );
-          matchedSum = matchedSum.plus(unitP.times(item.quantity));
+          matchedSum = matchedSum.plus(unitPrice.times(item.quantity));
         }
       }
 
@@ -320,7 +316,7 @@ export class CouponsService {
         );
       }
 
-      eligibleAmount = matchedSum.greaterThan(0) ? matchedSum : orderAmount;
+      eligibleAmount = matchedSum;
     }
 
     if (targetType === 'CUSTOMER' && targetIds.length > 0) {

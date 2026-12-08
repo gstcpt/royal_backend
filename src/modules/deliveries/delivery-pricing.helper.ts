@@ -431,6 +431,7 @@ export async function ensureDefaultDeliveryCompanies(prisma: PrismaClient) {
     estimatedDays: string;
     defaultMethod: DeliveryCalculationMethod;
     fixedPrice: number;
+    isActive: boolean;
     distanceBrackets: PricingBracket[];
     weightBrackets: PricingBracket[];
   }> = [
@@ -443,8 +444,9 @@ export async function ensureDefaultDeliveryCompanies(prisma: PrismaClient) {
       originState: "Mahdia",
       originCity: "Mahdia",
       estimatedDays: "24h - 48h",
-      defaultMethod: DeliveryCalculationMethod.DISTANCE,
-      fixedPrice: 9,
+      defaultMethod: DeliveryCalculationMethod.FIXED,
+      fixedPrice: 8,
+      isActive: true,
       distanceBrackets: DEFAULT_DISTANCE_BRACKETS,
       weightBrackets: DEFAULT_WEIGHT_BRACKETS,
     },
@@ -459,6 +461,7 @@ export async function ensureDefaultDeliveryCompanies(prisma: PrismaClient) {
       estimatedDays: "24h - 72h",
       defaultMethod: DeliveryCalculationMethod.WEIGHT,
       fixedPrice: 12,
+      isActive: false,
       distanceBrackets: DEFAULT_DISTANCE_BRACKETS,
       weightBrackets: DEFAULT_WEIGHT_BRACKETS,
     },
@@ -473,6 +476,7 @@ export async function ensureDefaultDeliveryCompanies(prisma: PrismaClient) {
       estimatedDays: "24h - 48h",
       defaultMethod: DeliveryCalculationMethod.FIXED,
       fixedPrice: 8,
+      isActive: false,
       distanceBrackets: DEFAULT_DISTANCE_BRACKETS,
       weightBrackets: DEFAULT_WEIGHT_BRACKETS,
     },
@@ -493,7 +497,7 @@ export async function ensureDefaultDeliveryCompanies(prisma: PrismaClient) {
         estimatedDays: item.estimatedDays,
         defaultMethod: item.defaultMethod,
         fixedPrice: item.fixedPrice,
-        isActive: true,
+        isActive: item.isActive,
         pricingMethods: {
           create: [
             {

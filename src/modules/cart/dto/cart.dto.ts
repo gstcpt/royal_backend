@@ -23,4 +23,9 @@ export class UpdateCartItemDto {
   @IsInt()
   @Min(1)
   quantity: number;
+
+  @ApiPropertyOptional({ description: 'Nouvelle variante sélectionnée' })
+  @IsString()
+  @IsOptional()
+  variantId?: string;
 }

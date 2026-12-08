@@ -1,6 +1,6 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsBoolean, IsInt, IsNumber, IsOptional, IsString, Min } from 'class-validator';
+import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Min } from 'class-validator';
 
 export class StorefrontQueryDto {
   @ApiPropertyOptional({ default: 1 })
@@ -86,6 +86,11 @@ export class StorefrontQueryDto {
   @IsString()
   @IsOptional()
   sortBy?: string;
+
+  @ApiPropertyOptional({ description: 'Retourner une seule image pour les listes légères', enum: ['true'] })
+  @IsIn(['true'])
+  @IsOptional()
+  compact?: string;
 
   @ApiPropertyOptional({
     description: 'Collection d’affichage spéciale',

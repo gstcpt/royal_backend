@@ -3,14 +3,16 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  ConflictException,
 } from "@nestjs/common";
+import { createHash } from "node:crypto";
 import * as fs from "fs";
 import * as path from "path";
 import * as net from "net";
 import { PrismaService } from "../../database/prisma.service";
 import {
   assertSafeExternalHost,
-  generateOrderProofToken,
+  verifyOrderProofToken,
 } from "../../common/utils/security.util";
 import { storeMediaAsset } from "./utils/media-storage.helper";
 import { buildDocumentPdfBuffer } from "./utils/pdf-smtp.helper";
@@ -19,6 +21,15 @@ import {
   sanitizePublicMarketingPixelsConfig,
   sendMetaCapiEvent,
 } from "./utils/meta-capi.helper";
+import {
+  buildFlouciVerificationRequest,
+  isFlouciVerificationConfigured,
+  validateFlouciVerificationResponse,
+} from "./utils/flouci-verification";
+import {
+  extractCarrierWebhookFields,
+  verifyCarrierWebhookSignature,
+} from "./utils/carrier-webhook-security";
 import {
   buildCustomNoteBlock,
   DEFAULT_LUXURY_EMAIL_TEMPLATES,
@@ -68,6 +79,10 @@ import {
   UpsertFaqDto,
   UpsertShowroomDto,
 } from "./dto/storefront-cms.dto";
+import {
+  calculateStockAfterMovement,
+  getStockLifecycleDelta,
+} from "./stock-lifecycle";
 
 export const ROYAL_CONTACT_INFO = {
   companyName: "Royal — Electro de Maison",
@@ -244,6 +259,8 @@ const DEFAULT_VIEWS = {
     showRatings: true,
     showSpecs: true,
     showRelatedProducts: true,
+    relatedTitle: "Vous aimerez aussi",
+    relatedSubtitle: "Découvrez d'autres articles de la même catégorie.",
     showShareButton: true,
     showWishlist: true,
     showCompare: true,
@@ -251,7 +268,7 @@ const DEFAULT_VIEWS = {
     enableImageZoom: true,
     enableImageAutoplay: true,
     mediaColumnSpan: 7,
-    galleryHeightPx: 540,
+    galleryHeightPx: 460,
     elementStyles: {},
     customBlocks: [],
     viewStyle: {},
@@ -786,7 +803,7 @@ export class StorefrontCmsService {
       logoUrl: identity.logoUrl || "/images/royal-logo.jpg",
       faviconUrl: identity.faviconUrl || "/icon.png",
       freeShippingThreshold: Number(map.get("shipping.free_threshold") ?? 150),
-      standardShippingFee: Number(map.get("shipping.standard_fee") ?? 7),
+      standardShippingFee: Number(map.get("shipping.standard_fee") ?? 8),
       vatStandard: Number(generalSettings?.vatStandard ?? 19),
       maintenance: {
         enabled: Boolean(generalSettings?.maintenanceMode),
@@ -7362,6 +7379,24 @@ export class StorefrontCmsService {
           section: "Système & CMS",
           visibility: "PRIVATE",
         },
+        {
+          key: "/dashboard/root/growth-hub",
+          label: "Centre Croissance, ERP & SEO",
+          section: "Système & CMS",
+          visibility: "PRIVATE",
+        },
+        {
+          key: "/dashboard/root/forms",
+          label: "Gestion des Formulaires",
+          section: "Système & CMS",
+          visibility: "PRIVATE",
+        },
+        {
+          key: "/dashboard/root/consent-popups",
+          label: "Pop-up Accueil & Cookies",
+          section: "Système & CMS",
+          visibility: "PRIVATE",
+        },
       ];
     }
     if (key === "purchaseOrders" || key === "purchaseReceipts") {
@@ -7384,9 +7419,190 @@ export class StorefrontCmsService {
         "customerReturns",
         "treasuryAccounts",
         "accountingEntries",
+        "consentLogs",
       ].includes(key)
     ) {
       return [];
+    }
+    if (key === "growthHub") {
+      return {
+        marketing: {
+          smartUpsellBundles: { enabled: false, maxItems: 3, bundleDiscountPct: 5, title: "Complétez votre équipement" },
+          whatsappAlerts: { enabled: false, abandonedCartDelayMin: 30, backInStockEnabled: false, phonePrefix: "+216" },
+          liveSocialProof: { enabled: false, minViewers: 5, maxViewers: 18, showLowStockUrgency: true },
+          installmentEstimator: { enabled: false, months: 3, minOrderTnd: 150, label: "Paiement en 3x sans frais" },
+          shoppableReels: { enabled: false, autoplayMuted: true },
+        },
+        erp: {
+          tiersCreditControl: { enabled: false, defaultCreditLimitTnd: 5000, blockOverLimit: false, b2bPriceTierEnabled: false },
+          supplierCump: { enabled: false, autoComputePmp: false, alertMarginBelowPct: 10 },
+          documentQrArchive: { enabled: false, embedVerificationQr: true, accountantZipExport: false },
+          lowStockReplenishment: { enabled: false, reorderPointDefault: 5, autoDraftPo: false },
+        },
+        seo: {
+          programmaticJsonLd: { enabled: false, includeOffers: true, includeAggregateRating: true, includeBreadcrumbs: true },
+          feedSegmentation: { enabled: false, customLabelHighMarginPct: 25, utmSourceDefault: "royal_catalog" },
+          qrTicketReferral: { enabled: false, rewardAmountTnd: 15, validityDays: 30 },
+        },
+        ux: {
+          miniCartDrawer: { enabled: true, freeShippingThresholdTnd: 150 },
+          mobileTopSearch: { enabled: true, placeholder: "Rechercher un article, SKU..." },
+          recentlyViewedStrip: { enabled: true, maxItems: 4, title: "Récemment consultés" },
+          whatsappQuickOrder: { enabled: true, phoneNumber: "+21648091914", buttonLabel: "Commander / Question via WhatsApp", messageTemplate: "Bonjour Royal, je suis intéressé par : {name} (SKU: {sku}) - {variant} à {price}" },
+          dashboardCommandPalette: { enabled: true },
+          ordersQuickProgression: { enabled: true, showPrintShortcut: true },
+          cmsSplitPreview: { enabled: true, defaultDevice: "desktop" },
+        },
+      };
+    }
+    if (key === "formsConfig") {
+      return {
+        forms: [
+          {
+            id: "quickOrder",
+            title: "Commande Rapide (Fiche Produit)",
+            description: "Formulaire express affiché sur la fiche article et dans la modale Achat Rapide.",
+            fields: [
+              { key: "firstName", label: "Prénom", labelAr: "الاسم", placeholder: "Votre prénom", type: "text", visible: true, required: true, width: "half" },
+              { key: "lastName", label: "Nom", labelAr: "اللقب", placeholder: "Votre nom", type: "text", visible: true, required: true, width: "half" },
+              { key: "phone", label: "Téléphone", labelAr: "رقم الهاتف", placeholder: "+216 XX XXX XXX", type: "tel", visible: true, required: true, width: "full" },
+              { key: "email", label: "E-mail", labelAr: "البريد الإلكتروني", placeholder: "exemple@email.com", type: "email", visible: false, required: false, width: "full" },
+              { key: "state", label: "Gouvernorat", labelAr: "الولاية", placeholder: "Sélectionnez votre gouvernorat", type: "text", visible: false, required: false, width: "half" },
+              { key: "city", label: "Ville / Délégation", labelAr: "المدينة", placeholder: "Votre ville", type: "text", visible: false, required: false, width: "half" },
+              { key: "street", label: "Adresse détaillée", labelAr: "العنوان", placeholder: "Rue, numéro, repère...", type: "text", visible: false, required: false, width: "full" },
+              { key: "notes", label: "Note de livraison", labelAr: "ملاحظة", placeholder: "Instructions éventuelles...", type: "textarea", visible: false, required: false, width: "full" },
+            ],
+          },
+          {
+            id: "checkout",
+            title: "Checkout Panier",
+            description: "Champs du tunnel de validation finale de commande (/checkout).",
+            fields: [
+              { key: "firstName", label: "Prénom", labelAr: "الاسم", placeholder: "Votre prénom", type: "text", visible: true, required: true, width: "half" },
+              { key: "lastName", label: "Nom", labelAr: "اللقب", placeholder: "Votre nom", type: "text", visible: true, required: true, width: "half" },
+              { key: "phone", label: "Téléphone", labelAr: "رقم الهاتف", placeholder: "+216 XX XXX XXX", type: "tel", visible: true, required: true, width: "half" },
+              { key: "email", label: "E-mail", labelAr: "البريد الإلكتروني", placeholder: "client@email.com", type: "email", visible: true, required: false, width: "half" },
+              { key: "state", label: "Gouvernorat", labelAr: "الولاية", placeholder: "Gouvernorat", type: "text", visible: true, required: true, width: "half" },
+              { key: "city", label: "Ville", labelAr: "المدينة", placeholder: "Ville / Délégation", type: "text", visible: true, required: true, width: "half" },
+              { key: "street", label: "Adresse", labelAr: "العنوان", placeholder: "Rue, résidence...", type: "text", visible: true, required: true, width: "full" },
+              { key: "postalCode", label: "Code Postal", labelAr: "الترقيم البريدي", placeholder: "Ex: 5100", type: "text", visible: true, required: false, width: "half" },
+              { key: "notes", label: "Instructions de livraison", labelAr: "ملاحظات التوصيل", placeholder: "Disponibilité, étage...", type: "textarea", visible: true, required: false, width: "full" },
+            ],
+          },
+          {
+            id: "contact",
+            title: "Formulaire Contact",
+            description: "Page publique /contact pour les demandes clients et SAV.",
+            fields: [
+              { key: "fullName", label: "Nom Complet", labelAr: "الاسم الكامل", placeholder: "Ex: Ahmed Ben Ali", type: "text", visible: true, required: true, width: "half" },
+              { key: "phone", label: "Téléphone", labelAr: "رقم الهاتف", placeholder: "+216 XX XXX XXX", type: "tel", visible: true, required: true, width: "half" },
+              { key: "email", label: "E-mail", labelAr: "البريد الإلكتروني", placeholder: "vous@exemple.tn", type: "email", visible: true, required: false, width: "full" },
+              { key: "subject", label: "Objet", labelAr: "الموضوع", placeholder: "Demande d'information, SAV...", type: "text", visible: true, required: true, width: "full" },
+              { key: "message", label: "Message", labelAr: "الرسالة", placeholder: "Décrivez votre besoin...", type: "textarea", visible: true, required: true, width: "full" },
+            ],
+          },
+          {
+            id: "newsletter",
+            title: "Inscription Newsletter",
+            description: "Collecte d'abonnés dans le footer et les sections marketing.",
+            fields: [
+              { key: "email", label: "Adresse E-mail", labelAr: "البريد الإلكتروني", placeholder: "votre@email.com", type: "email", visible: true, required: true, width: "full" },
+              { key: "firstName", label: "Prénom", labelAr: "الاسم", placeholder: "Votre prénom", type: "text", visible: false, required: false, width: "half" },
+              { key: "phone", label: "Téléphone WhatsApp", labelAr: "واتساب", placeholder: "+216 XX XXX XXX", type: "tel", visible: false, required: false, width: "half" },
+            ],
+          },
+          {
+            id: "review",
+            title: "Avis Client (Produit)",
+            description: "Formulaire d'avis et notation sur les fiches articles.",
+            fields: [
+              { key: "authorName", label: "Nom affiché", labelAr: "الاسم", placeholder: "Votre nom", type: "text", visible: true, required: true, width: "half" },
+              { key: "body", label: "Commentaire", labelAr: "التعليق", placeholder: "Partagez votre expérience...", type: "textarea", visible: true, required: true, width: "full" },
+            ],
+          },
+          {
+            id: "trackOrder",
+            title: "Suivi de Commande",
+            description: "Formulaire public /track-order.",
+            fields: [
+              { key: "reference", label: "Référence Commande", labelAr: "مرجع الطلب", placeholder: "CMD-...", type: "text", visible: true, required: true, width: "half" },
+              { key: "contact", label: "Téléphone ou E-mail", labelAr: "الهاتف أو البريد", placeholder: "+216... ou email", type: "text", visible: true, required: true, width: "half" },
+            ],
+          },
+          {
+            id: "register",
+            title: "Inscription Client",
+            description: "Formulaire de création de compte client (/register).",
+            fields: [
+              { key: "firstName", label: "Prénom", labelAr: "الاسم", placeholder: "Prénom", type: "text", visible: true, required: true, width: "half" },
+              { key: "lastName", label: "Nom", labelAr: "اللقب", placeholder: "Nom", type: "text", visible: true, required: true, width: "half" },
+              { key: "email", label: "E-mail", labelAr: "البريد الإلكتروني", placeholder: "client@email.com", type: "email", visible: true, required: true, width: "full" },
+              { key: "phone", label: "Téléphone", labelAr: "رقم الهاتف", placeholder: "+216 XX XXX XXX", type: "tel", visible: true, required: false, width: "full" },
+            ],
+          },
+        ],
+      };
+    }
+    if (key === "welcomePopup") {
+      return {
+        enabled: false,
+        content: {
+          badge: "Offre de Bienvenue",
+          title: "Bienvenue chez Royal Électro",
+          subtitle: "Profitez de votre avantage exclusif sur votre première commande en ligne.",
+          ctaLabel: "Découvrir le catalogue",
+          ctaHref: "/articles",
+          promoCode: "ROYAL10",
+          imageUrl: "",
+        },
+        style: {
+          layout: "centered",
+          position: "center",
+          maxWidthPx: 520,
+          bgColor: "#FFFFFF",
+          textColor: "#111827",
+          accentColor: "#C59B27",
+          overlayBlur: true,
+          borderRadiusPx: 24,
+        },
+        behavior: {
+          delaySeconds: 3,
+          frequencyDays: 7,
+          showOnMobile: true,
+          showOnDesktop: true,
+          collectEmail: false,
+        },
+      };
+    }
+    if (key === "consentSettings") {
+      return {
+        enabled: true,
+        content: {
+          title: "Préférences de confidentialité & Cookies",
+          description: "Nous utilisons des cookies essentiels au fonctionnement du panier et, avec votre accord, des cookies analytiques et marketing.",
+          acceptAllLabel: "Tout accepter",
+          rejectAllLabel: "Refuser optionnels",
+          customizeLabel: "Personnaliser",
+          saveLabel: "Enregistrer",
+          privacyPolicyUrl: "/privacy",
+        },
+        style: {
+          position: "bottom-bar",
+          bgColor: "#FFFFFF",
+          textColor: "#111827",
+          accentColor: "#C59B27",
+          borderRadiusPx: 20,
+          showBackdrop: false,
+        },
+        functions: {
+          essentialLocked: true,
+          analyticsEnabled: true,
+          marketingPixelsEnabled: true,
+          personalizationEnabled: true,
+          blockPixelsUntilConsent: true,
+          consentExpiryDays: 180,
+        },
+      };
     }
     if (key === "paymentMethods") {
       return [
@@ -7461,7 +7677,7 @@ export class StorefrontCmsService {
         vatReduced: 7,
         fiscalStamp: 1.0,
         freeShippingThreshold: 300,
-        defaultShippingFee: 12,
+        defaultShippingFee: 8,
         lowStockDefaultAlert: 10,
         stockDeductionMode: "AUTOMATIC",
         posDefaultOpeningBalance: 200,
@@ -7511,6 +7727,21 @@ export class StorefrontCmsService {
             "Réglez instantanément par Wallet Flouci ou carte bancaire tunisienne.",
           successUrl: "/order-confirmation",
           failUrl: "/checkout?paymentError=flouci",
+          verification: {
+            enabled: false,
+            endpointPath: "",
+            method: "GET",
+            headersTemplate: "{}",
+            bodyTemplate: "{}",
+            statusPath: "",
+            successStatuses: "PAID,SUCCESS,COMPLETED",
+            paymentIdPath: "",
+            transactionIdPath: "",
+            amountPath: "",
+            currencyPath: "",
+            amountUnit: "MILLIMES",
+            returnPaymentIdQueryParam: "payment_id",
+          },
         },
         clictopay: {
           enabled: false,
@@ -7558,7 +7789,7 @@ export class StorefrontCmsService {
           alwaysPreviewBeforePrint: true,
           showroomCode: "SIEGE",
           isDefaultPos: false,
-          isActive: true,
+          isActive: false,
           headerNote: "Facture & Bon de Livraison Officiel Royal",
         },
       ];
@@ -7587,8 +7818,30 @@ export class StorefrontCmsService {
           id: "cw-aramex",
           code: "aramex",
           name: "Aramex Tunisie",
-          isActive: true,
-          webhookSecret: "royal-aramex-wh-2026",
+          isActive: false,
+          webhookSecret: "",
+          signatureHeader: "x-event-signature",
+          signaturePrefix: "sha256=",
+          signatureAlgorithm: "sha256",
+          signatureEncoding: "hex",
+          signedPayloadFormat: "TIMESTAMP_DOT_BODY",
+          timestampHeader: "x-event-time",
+          timestampUnit: "SECONDS",
+          replayWindowSeconds: 300,
+          payloadMapping: {
+            eventIdPath: "event_id",
+            trackingNumberPath: "tracking_number",
+            orderReferencePath: "order_reference",
+            statusPath: "status",
+            notePath: "note",
+            codCollectedPath: "cod_collected",
+            statusMapping: {
+              PREPARING: "PREPARING",
+              IN_TRANSIT: "IN_TRANSIT",
+              DELIVERED: "DELIVERED",
+              FAILED_RETURN: "FAILED_RETURN",
+            },
+          },
           trackingBaseUrl:
             "https://www.aramex.com/track/results?ShipmentNumber=",
           apiUrl: "",
@@ -7598,8 +7851,30 @@ export class StorefrontCmsService {
           id: "cw-first",
           code: "first-delivery",
           name: "First Delivery Group",
-          isActive: true,
-          webhookSecret: "royal-first-wh-2026",
+          isActive: false,
+          webhookSecret: "",
+          signatureHeader: "x-event-signature",
+          signaturePrefix: "sha256=",
+          signatureAlgorithm: "sha256",
+          signatureEncoding: "hex",
+          signedPayloadFormat: "TIMESTAMP_DOT_BODY",
+          timestampHeader: "x-event-time",
+          timestampUnit: "SECONDS",
+          replayWindowSeconds: 300,
+          payloadMapping: {
+            eventIdPath: "event_id",
+            trackingNumberPath: "tracking_number",
+            orderReferencePath: "order_reference",
+            statusPath: "status",
+            notePath: "note",
+            codCollectedPath: "cod_collected",
+            statusMapping: {
+              PREPARING: "PREPARING",
+              IN_TRANSIT: "IN_TRANSIT",
+              DELIVERED: "DELIVERED",
+              FAILED_RETURN: "FAILED_RETURN",
+            },
+          },
           trackingBaseUrl: "https://www.firstdeliverygroup.com/tracking?code=",
           apiUrl: "",
           apiKey: "",
@@ -7609,7 +7884,29 @@ export class StorefrontCmsService {
           code: "intigo",
           name: "Intigo Delivery",
           isActive: false,
-          webhookSecret: "royal-intigo-wh-2026",
+          webhookSecret: "",
+          signatureHeader: "x-event-signature",
+          signaturePrefix: "sha256=",
+          signatureAlgorithm: "sha256",
+          signatureEncoding: "hex",
+          signedPayloadFormat: "TIMESTAMP_DOT_BODY",
+          timestampHeader: "x-event-time",
+          timestampUnit: "SECONDS",
+          replayWindowSeconds: 300,
+          payloadMapping: {
+            eventIdPath: "event_id",
+            trackingNumberPath: "tracking_number",
+            orderReferencePath: "order_reference",
+            statusPath: "status",
+            notePath: "note",
+            codCollectedPath: "cod_collected",
+            statusMapping: {
+              PREPARING: "PREPARING",
+              IN_TRANSIT: "IN_TRANSIT",
+              DELIVERED: "DELIVERED",
+              FAILED_RETURN: "FAILED_RETURN",
+            },
+          },
           trackingBaseUrl: "https://intigo.tn/track/",
           apiUrl: "",
           apiKey: "",
@@ -8081,6 +8378,11 @@ export class StorefrontCmsService {
       "aiProvider",
       "carrierWebhooks",
       "carrierLogs",
+      "growthHub",
+      "welcomePopup",
+      "consentSettings",
+      "consentLogs",
+      "formsConfig",
     ];
     if (!allowed.includes(key)) {
       throw new BadRequestException("Clé de configuration invalide.");
@@ -8176,9 +8478,29 @@ export class StorefrontCmsService {
         updatedAt: row?.updatedAt || null,
       };
     } else if (key === "carrierWebhooks" && Array.isArray(parsed)) {
+      const defaults = Array.isArray(fallback) ? fallback : [];
+      const savedByCode = new Map(
+        parsed
+          .filter((carrier: any) => carrier?.code)
+          .map((carrier: any) => [
+            String(carrier.code).toLowerCase(),
+            carrier,
+          ]),
+      );
+      const defaultCodes = new Set(
+        defaults.map((carrier: any) => String(carrier.code).toLowerCase()),
+      );
+      const mergedCarriers = defaults.map((carrier: any) => ({
+        ...carrier,
+        ...(savedByCode.get(String(carrier.code).toLowerCase()) || {}),
+      }));
+      parsed.forEach((carrier: any) => {
+        const code = String(carrier?.code || "").toLowerCase();
+        if (code && !defaultCodes.has(code)) mergedCarriers.push(carrier);
+      });
       result = {
         key,
-        value: parsed,
+        value: mergedCarriers,
         updatedAt: row?.updatedAt || null,
       };
     } else {
@@ -8225,6 +8547,11 @@ export class StorefrontCmsService {
       "systemFailures",
       "visibility",
       "roleViews",
+      "growthHub",
+      "welcomePopup",
+      "consentSettings",
+      "consentLogs",
+      "formsConfig",
     ]);
     const rootOnlyWriteKeys = new Set([
       ...rootOnlyReadKeys,
@@ -8533,6 +8860,11 @@ export class StorefrontCmsService {
       "aiProvider",
       "carrierWebhooks",
       "carrierLogs",
+      "growthHub",
+      "welcomePopup",
+      "consentSettings",
+      "consentLogs",
+      "formsConfig",
     ];
     if (!allowed.includes(key)) {
       throw new BadRequestException("Clé de configuration invalide.");
@@ -8828,6 +9160,59 @@ export class StorefrontCmsService {
     };
   }
 
+  async getPublicGrowthExperiences() {
+    const [growthRes, popupRes, consentRes] = await Promise.all([
+      this.getSysConfig("growthHub"),
+      this.getSysConfig("welcomePopup"),
+      this.getSysConfig("consentSettings"),
+    ]);
+    const growth = (growthRes?.value || this.getExtendedSysConfigDefault("growthHub")) as any;
+    const welcomePopup = (popupRes?.value || this.getExtendedSysConfigDefault("welcomePopup")) as any;
+    const consentSettings = (consentRes?.value || this.getExtendedSysConfigDefault("consentSettings")) as any;
+    return {
+      welcomePopup,
+      consentSettings,
+      marketing: growth?.marketing || {},
+      seo: growth?.seo || {},
+      ux: growth?.ux || (this.getExtendedSysConfigDefault("growthHub") as any).ux,
+    };
+  }
+
+  async getPublicFormsConfig() {
+    const res = await this.getSysConfig("formsConfig");
+    return res?.value || this.getExtendedSysConfigDefault("formsConfig");
+  }
+
+  async logVisitorConsent(payload: Record<string, any>, userAgent = "") {
+    const consentCfg = ((await this.getSysConfig("consentSettings"))?.value ||
+      this.getExtendedSysConfigDefault("consentSettings")) as any;
+    if (!consentCfg?.enabled) {
+      return { ok: true, skipped: true };
+    }
+    const currentLogs = Array.isArray((await this.getSysConfig("consentLogs"))?.value)
+      ? ((await this.getSysConfig("consentLogs")).value as any[])
+      : [];
+    const entry = {
+      id: `cns_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      visitorId: String(payload?.visitorId || "anon").slice(0, 64),
+      decision: String(payload?.decision || "CUSTOM").slice(0, 32),
+      categories: {
+        essential: true,
+        analytics: Boolean(payload?.categories?.analytics),
+        marketing: Boolean(payload?.categories?.marketing),
+        personalization: Boolean(payload?.categories?.personalization),
+      },
+      locale: String(payload?.locale || "fr").slice(0, 8),
+      pagePath: String(payload?.pagePath || "/").slice(0, 160),
+      deviceType: String(payload?.deviceType || "desktop").slice(0, 24),
+      userAgentShort: String(userAgent || "").slice(0, 120),
+      createdAt: new Date().toISOString(),
+    };
+    const nextLogs = [entry, ...currentLogs].slice(0, 1000);
+    await this.updateSysConfig("consentLogs", nextLogs, "PUBLIC_VISITOR");
+    return { ok: true, id: entry.id };
+  }
+
   async applyStockLifecycle(
     dto: {
       docType: "BS" | "BL" | "FACT" | "BE" | "BR" | "RET" | "INV" | "TRF";
@@ -8838,12 +9223,25 @@ export class StorefrontCmsService {
     },
     actor: string,
   ) {
+    const docReference = String(dto.docReference || "").trim();
+    if (!docReference) {
+      throw new BadRequestException("La référence du document est obligatoire.");
+    }
+    if (!Array.isArray(dto.items) || dto.items.length === 0) {
+      throw new BadRequestException("Le document doit contenir au moins un article.");
+    }
+
+    const requestedWarehouse = dto.warehouseId
+      ? await this.prisma.warehouse.findUnique({
+          where: { id: dto.warehouseId },
+        })
+      : null;
+    if (dto.warehouseId && (!requestedWarehouse || requestedWarehouse.isDeleted)) {
+      throw new BadRequestException("L’entrepôt demandé est introuvable ou supprimé.");
+    }
+
     const defaultWh =
-      (dto.warehouseId
-        ? await this.prisma.warehouse.findUnique({
-            where: { id: dto.warehouseId },
-          })
-        : null) ||
+      requestedWarehouse ||
       (await this.prisma.warehouse.findFirst({
         where: { isDefault: true, isDeleted: false },
       })) ||
@@ -8861,32 +9259,79 @@ export class StorefrontCmsService {
       after: number;
     }> = [];
 
-    await this.prisma.$transaction(async (tx) => {
-      for (const item of dto.items || []) {
-        const qty = Math.max(0, Math.round(Number(item.quantity || 0)));
-        if (qty <= 0) continue;
+    const resolvedItems = new Map<
+      string,
+      { variant: any; quantity: number }
+    >();
+    for (const item of dto.items) {
+      const quantity = Number(item.quantity);
+      getStockLifecycleDelta(dto.docType, dto.restore, quantity);
 
-        let variant: any = null;
-        if (item.variantId) {
-          variant = await tx.productVariant.findUnique({
-            where: { id: item.variantId },
-            include: {
-              product: { select: { id: true, dimensionsJson: true } },
+      let variant: any = null;
+      if (item.variantId) {
+        variant = await this.prisma.productVariant.findUnique({
+          where: { id: item.variantId },
+          include: {
+            product: {
+              select: { id: true, dimensionsJson: true, isDeleted: true },
             },
+          },
+        });
+      } else if (item.sku?.trim()) {
+        variant = await this.prisma.productVariant.findFirst({
+          where: {
+            OR: [{ sku: item.sku.trim() }, { product: { sku: item.sku.trim() } }],
+            isDeleted: false,
+          },
+          include: {
+            product: {
+              select: { id: true, dimensionsJson: true, isDeleted: true },
+            },
+          },
+        });
+      }
+
+      if (!variant || variant.isDeleted || variant.product?.isDeleted) {
+        throw new BadRequestException(
+          `L’article ${item.variantId || item.sku || "(sans identifiant)"} est introuvable ou supprimé.`,
+        );
+      }
+
+      const existing = resolvedItems.get(variant.id);
+      resolvedItems.set(variant.id, {
+        variant,
+        quantity: (existing?.quantity || 0) + quantity,
+      });
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      for (const { variant, quantity } of resolvedItems.values()) {
+        const delta = getStockLifecycleDelta(
+          dto.docType,
+          dto.restore,
+          quantity,
+        );
+        const idempotencyKey = createHash("sha256")
+          .update(`${dto.docType}:${docReference}:${variant.id}:${defaultWh.id}`)
+          .digest("hex");
+        const priorMovement = await tx.stockMovement.findUnique({
+          where: { idempotencyKey },
+        });
+        if (priorMovement) {
+          if (priorMovement.quantityDelta !== delta) {
+            throw new ConflictException(
+              `Le document ${docReference} a déjà été appliqué avec une quantité différente.`,
+            );
+          }
+          updated.push({
+            variantId: variant.id,
+            sku: variant.sku,
+            warehouseId: defaultWh.id,
+            before: priorMovement.quantityBefore,
+            after: priorMovement.quantityAfter,
           });
+          continue;
         }
-        if (!variant && item.sku) {
-          variant = await tx.productVariant.findFirst({
-            where: {
-              OR: [{ sku: item.sku }, { product: { sku: item.sku } }],
-              isDeleted: false,
-            },
-            include: {
-              product: { select: { id: true, dimensionsJson: true } },
-            },
-          });
-        }
-        if (!variant) continue;
 
         let stock = await tx.stock.findUnique({
           where: {
@@ -8897,11 +9342,16 @@ export class StorefrontCmsService {
           },
         });
         if (!stock) {
+          if (delta < 0) {
+            throw new BadRequestException(
+              `Aucun stock n’existe pour l’article ${variant.sku || variant.id}; la sortie est refusée.`,
+            );
+          }
           stock = await tx.stock.create({
             data: {
               variantId: variant.id,
               warehouseId: defaultWh.id,
-              physicalQty: 120,
+              physicalQty: 0,
               reservedQty: 0,
               reorderPoint: 10,
             },
@@ -8909,31 +9359,40 @@ export class StorefrontCmsService {
         }
 
         const before = stock.physicalQty;
-        const isInflowDoc =
-          dto.docType === "BE" || dto.docType === "BR" || dto.docType === "RET";
-        const isPositive = isInflowDoc ? !dto.restore : Boolean(dto.restore);
-        const delta = isPositive ? qty : -qty;
-        const after = Math.max(0, before + delta);
-
-        await tx.stock.update({
-          where: { id: stock.id },
+        const after = calculateStockAfterMovement(
+          before,
+          stock.reservedQty,
+          delta,
+        );
+        const stockUpdate = await tx.stock.updateMany({
+          where: {
+            id: stock.id,
+            physicalQty: before,
+            reservedQty: stock.reservedQty,
+          },
           data: { physicalQty: after },
         });
+        if (stockUpdate.count !== 1) {
+          throw new ConflictException(
+            `Le stock de l’article ${variant.sku || variant.id} a changé. Veuillez réessayer.`,
+          );
+        }
 
         await tx.stockMovement.create({
           data: {
+            idempotencyKey,
             stockId: stock.id,
-            type: isPositive
+            type: delta > 0
               ? dto.docType === "BE" || dto.docType === "BR"
                 ? "PURCHASE_IN"
                 : "RETURN_IN"
               : "SALE_OUT",
-            quantityDelta: after - before,
+            quantityDelta: delta,
             quantityBefore: before,
             quantityAfter: after,
-            reason: `${dto.docType} ${dto.docReference} (${isPositive ? "Entrée / Réintégration" : "Sortie / Décrémentation"})`,
+            reason: `${dto.docType} ${docReference} (${delta > 0 ? "Entrée / Réintégration" : "Sortie / Décrémentation"})`,
             referenceType: dto.docType,
-            referenceId: dto.docReference,
+            referenceId: docReference,
             performedBy: actor || "SYSTEM",
           },
         });
@@ -8968,7 +9427,7 @@ export class StorefrontCmsService {
 
     return {
       docType: dto.docType,
-      docReference: dto.docReference,
+      docReference,
       updatedCount: updated.length,
       updated,
     };
@@ -9001,20 +9460,30 @@ export class StorefrontCmsService {
 
   async getPublicPaymentGateways() {
     const cfg: any = (await this.getSysConfig("paymentGateways")).value || {};
+    const flouciVerification = cfg.flouci?.verification || {};
+    const flouciVerificationReady =
+      isFlouciVerificationConfigured(flouciVerification) &&
+      Boolean(String(cfg.flouci?.appToken || "").trim()) &&
+      Boolean(String(cfg.flouci?.appSecret || "").trim());
     return {
       codEnabled: cfg.codEnabled !== false,
       bankTransferEnabled: Boolean(cfg.bankTransferEnabled),
       bankRib: cfg.bankTransferEnabled ? cfg.bankRib || "" : "",
       flouci: {
-        enabled: Boolean(cfg.flouci?.enabled),
+        enabled: Boolean(cfg.flouci?.enabled && flouciVerificationReady),
         isPubliclyVisible: Boolean(
-          cfg.flouci?.enabled && cfg.flouci?.isPubliclyVisible,
+          cfg.flouci?.enabled &&
+            cfg.flouci?.isPubliclyVisible &&
+            flouciVerificationReady,
         ),
         mode: cfg.flouci?.mode || "SANDBOX",
         label: cfg.flouci?.label || "Paiement Mobile & Carte via Flouci (TND)",
         description:
           cfg.flouci?.description ||
           "Payez instantanément par Wallet Flouci ou carte bancaire tunisienne.",
+        returnPaymentIdQueryParam: String(
+          flouciVerification.returnPaymentIdQueryParam || "payment_id",
+        ),
       },
       clictopay: {
         enabled: Boolean(cfg.clictopay?.enabled),
@@ -9033,6 +9502,7 @@ export class StorefrontCmsService {
 
   async initFlouciPayment(dto: {
     orderReference: string;
+    orderToken: string;
     amountTnd: number;
     successUrl?: string;
     failUrl?: string;
@@ -9044,6 +9514,11 @@ export class StorefrontCmsService {
     if (!order) {
       throw new NotFoundException(
         "Commande introuvable pour le paiement Flouci.",
+      );
+    }
+    if (!verifyOrderProofToken(order.id, order.reference, dto.orderToken)) {
+      throw new ForbiddenException(
+        "Jeton de commande invalide pour initialiser le paiement Flouci.",
       );
     }
     const authoritativeAmountTnd = Number(order.totalAmount || 0);
@@ -9061,6 +9536,11 @@ export class StorefrontCmsService {
     if (!flouci.enabled) {
       throw new BadRequestException(
         "La passerelle Flouci est actuellement désactivée.",
+      );
+    }
+    if (!isFlouciVerificationConfigured(flouci.verification)) {
+      throw new BadRequestException(
+        "La vérification serveur Flouci doit être configurée et activée avant toute activation du paiement.",
       );
     }
     const appToken = String(flouci.appToken || "").trim();
@@ -9102,16 +9582,18 @@ export class StorefrontCmsService {
       );
       return assertSafeRedirectUrl(expanded, defaultUrl);
     };
-    const proofToken = generateOrderProofToken(order.id, order.reference);
-    const defaultSuccess = `${frontendOrigin}/order-confirmation/${encodeURIComponent(order.reference)}?paid=flouci&token=${encodeURIComponent(proofToken)}`;
+    const defaultSuccess = `${frontendOrigin}/order-confirmation/${encodeURIComponent(order.reference)}?payment=flouci`;
     const defaultFail = `${frontendOrigin}/checkout?paymentError=flouci&ref=${encodeURIComponent(order.reference)}`;
     const cfgSuccess = String(flouci.successUrl || "").trim();
     const cfgFail = String(flouci.failUrl || "").trim();
-    const successLink = dto.successUrl
+    const configuredSuccessLink = dto.successUrl
       ? assertSafeRedirectUrl(dto.successUrl, defaultSuccess)
       : cfgSuccess && cfgSuccess !== "/order-confirmation"
         ? resolveFlouciUrl(cfgSuccess, defaultSuccess)
         : defaultSuccess;
+    const successUrlWithVerificationMarker = new URL(configuredSuccessLink);
+    successUrlWithVerificationMarker.searchParams.set("payment", "flouci");
+    const successLink = successUrlWithVerificationMarker.toString();
     const failLink = dto.failUrl
       ? assertSafeRedirectUrl(dto.failUrl, defaultFail)
       : cfgFail && cfgFail !== "/checkout?paymentError=flouci"
@@ -9138,6 +9620,9 @@ export class StorefrontCmsService {
 
     const json: any = await res.json().catch(() => ({}));
     const link = json?.result?.link || json?.link;
+    const paymentId = String(
+      json?.result?.payment_id || json?.payment_id || "",
+    ).trim();
     if (!res.ok || !link) {
       throw new BadRequestException(
         json?.message ||
@@ -9145,12 +9630,209 @@ export class StorefrontCmsService {
           `Impossible d'initialiser le paiement Flouci (HTTP ${res.status}).`,
       );
     }
+    if (!paymentId) {
+      throw new BadRequestException(
+        "Flouci n’a pas retourné d’identifiant de paiement vérifiable.",
+      );
+    }
+
+    const onlinePayment = await this.prisma.payment.findFirst({
+      where: { orderId: order.id, method: "CARD_ONLINE" },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, status: true, provider: true },
+    });
+    if (
+      !onlinePayment ||
+      (onlinePayment.status !== "PENDING" &&
+        onlinePayment.status !== "PROCESSING") ||
+      (onlinePayment.provider && onlinePayment.provider !== "FLOUCI")
+    ) {
+      throw new ConflictException(
+        "Aucun paiement en ligne Flouci en attente n’est associé à cette commande.",
+      );
+    }
+    await this.prisma.payment.update({
+      where: { id: onlinePayment.id },
+      data: {
+        provider: "FLOUCI",
+        providerResponse: { state: "INITIATED", paymentId },
+      },
+    });
 
     return {
       paymentUrl: link,
-      paymentId: json?.result?.payment_id || null,
+      paymentId,
       orderReference: dto.orderReference,
     };
+  }
+
+  async verifyFlouciPayment(dto: {
+    orderReference: string;
+    orderToken: string;
+    paymentId: string;
+  }) {
+    const order = await this.prisma.order.findFirst({
+      where: { reference: dto.orderReference, isDeleted: false },
+      select: { id: true, reference: true, totalAmount: true },
+    });
+    if (!order) {
+      throw new NotFoundException("Commande introuvable pour la vérification Flouci.");
+    }
+    if (!verifyOrderProofToken(order.id, order.reference, dto.orderToken)) {
+      throw new ForbiddenException("Jeton de commande invalide.");
+    }
+    const payment = await this.prisma.payment.findFirst({
+      where: { orderId: order.id, method: "CARD_ONLINE" },
+      orderBy: { createdAt: "desc" },
+      select: {
+        id: true,
+        status: true,
+        provider: true,
+        providerRef: true,
+        providerResponse: true,
+      },
+    });
+    if (!payment) {
+      throw new NotFoundException("Paiement en ligne introuvable pour cette commande.");
+    }
+    if (payment.status === "COMPLETED") {
+      if (payment.provider === "FLOUCI" && payment.providerRef) {
+        return { verified: true, status: "COMPLETED" };
+      }
+      throw new ConflictException(
+        "Cette commande a déjà un paiement confirmé par un autre moyen.",
+      );
+    }
+    if (payment.status !== "PENDING" && payment.status !== "PROCESSING") {
+      throw new ConflictException("Ce paiement n’est plus vérifiable.");
+    }
+    const providerResponse =
+      payment.providerResponse &&
+      typeof payment.providerResponse === "object" &&
+      !Array.isArray(payment.providerResponse)
+        ? (payment.providerResponse as Record<string, unknown>)
+        : null;
+    if (
+      payment.provider !== "FLOUCI" ||
+      providerResponse?.state !== "INITIATED" ||
+      providerResponse.paymentId !== dto.paymentId
+    ) {
+      throw new ForbiddenException(
+        "L’identifiant Flouci ne correspond pas à une session initialisée pour cette commande.",
+      );
+    }
+
+    const cfg: any = (await this.getSysConfig("paymentGateways")).value || {};
+    const flouci = cfg.flouci || {};
+    const contract = flouci.verification || {};
+    if (!flouci.enabled || !isFlouciVerificationConfigured(contract)) {
+      throw new BadRequestException(
+        "La vérification serveur Flouci est désactivée ou incomplète.",
+      );
+    }
+    const appToken = String(flouci.appToken || "").trim();
+    const appSecret = String(flouci.appSecret || "").trim();
+    if (!appToken || !appSecret) {
+      throw new BadRequestException("Les identifiants Flouci ne sont pas configurés.");
+    }
+
+    const request = buildFlouciVerificationRequest({
+      endpointPath: String(contract.endpointPath),
+      method: contract.method,
+      headersTemplate: String(contract.headersTemplate || "{}"),
+      bodyTemplate: String(contract.bodyTemplate || "{}"),
+      values: {
+        paymentId: dto.paymentId,
+        orderReference: order.reference,
+        amountTnd: Number(order.totalAmount).toFixed(3),
+        currency: "TND",
+        appToken,
+        appSecret,
+      },
+    });
+    const response = await fetch(request.url, {
+      method: request.method,
+      headers: {
+        ...(request.method === "POST"
+          ? { "content-type": "application/json" }
+          : {}),
+        ...request.headers,
+      },
+      body: request.body,
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      throw new BadRequestException(
+        `La vérification Flouci a échoué (HTTP ${response.status}).`,
+      );
+    }
+    let responseJson: unknown;
+    try {
+      responseJson = await response.json();
+    } catch {
+      throw new BadRequestException("Réponse de vérification Flouci invalide.");
+    }
+
+    const result = validateFlouciVerificationResponse({
+      response: responseJson,
+      contract: {
+        statusPath: String(contract.statusPath),
+        successStatuses: Array.isArray(contract.successStatuses)
+          ? contract.successStatuses.map(String)
+          : String(contract.successStatuses || "")
+              .split(",")
+              .map((status: string) => status.trim())
+              .filter(Boolean),
+        paymentIdPath: String(contract.paymentIdPath),
+        transactionIdPath: String(contract.transactionIdPath),
+        amountPath: String(contract.amountPath),
+        currencyPath: String(contract.currencyPath),
+        amountUnit: contract.amountUnit,
+      },
+      expectedPaymentId: dto.paymentId,
+      expectedAmountTnd: Number(order.totalAmount),
+      expectedCurrency: "TND",
+    });
+    if (!result.isPaid) {
+      return { verified: false, status: result.status };
+    }
+
+    const update = await this.prisma.payment.updateMany({
+      where: {
+        id: payment.id,
+        status: { in: ["PENDING", "PROCESSING"] },
+        providerRef: null,
+      },
+      data: {
+        status: "COMPLETED",
+        provider: "FLOUCI",
+        providerRef: result.transactionId,
+        providerResponse: {
+          status: result.status,
+          amountTnd: result.amountTnd,
+          currency: result.currency,
+          transactionId: result.transactionId,
+          verifiedAt: new Date().toISOString(),
+        },
+        paidAt: new Date(),
+      },
+    });
+    if (update.count === 0) {
+      const current = await this.prisma.payment.findUnique({
+        where: { id: payment.id },
+        select: { status: true, provider: true, providerRef: true },
+      });
+      if (
+        current?.status === "COMPLETED" &&
+        current.provider === "FLOUCI" &&
+        current.providerRef === result.transactionId
+      ) {
+        return { verified: true, status: "COMPLETED" };
+      }
+      throw new ConflictException("Le paiement a changé pendant sa vérification.");
+    }
+    return { verified: true, status: "COMPLETED" };
   }
 
   private normalizeCarrierStatus(
@@ -9189,18 +9871,51 @@ export class StorefrontCmsService {
     return "PREPARING";
   }
 
+  private async reserveCarrierWebhookEvent(
+    carrierCode: string,
+    eventId: string,
+  ): Promise<string | null> {
+    const now = new Date();
+    await this.prisma.settings.deleteMany({
+      where: {
+        group: "WEBHOOK_EVENT",
+        updatedAt: { lt: new Date(now.getTime() - 86_400_000) },
+      },
+    });
+    const digest = createHash("sha256")
+      .update(`${carrierCode}:${eventId}`)
+      .digest("hex");
+    const key = `webhook.carrier_event.${digest}`;
+    try {
+      await this.prisma.settings.create({
+        data: {
+          key,
+          value: JSON.stringify({ carrierCode, eventId, receivedAt: now.toISOString() }),
+          group: "WEBHOOK_EVENT",
+        },
+      });
+      return key;
+    } catch (error: unknown) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "P2002"
+      ) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   async processCarrierWebhook(
     carrierCode: string,
-    payload: {
-      trackingNumber?: string;
-      orderReference?: string;
-      status: string;
-      secret?: string;
-      note?: string;
-      codCollected?: boolean;
-    },
-    headerSecret?: string,
+    payload: Record<string, unknown>,
     bypassSecretCheck = false,
+    requestContext?: {
+      rawBody?: Buffer;
+      headers: Record<string, string | string[] | undefined>;
+    },
   ) {
     const code = String(carrierCode || "")
       .trim()
@@ -9214,21 +9929,89 @@ export class StorefrontCmsService {
     if (!carrierCfg && !bypassSecretCheck) {
       throw new NotFoundException(`Transporteur inconnu : ${carrierCode}`);
     }
-    if (!bypassSecretCheck && carrierCfg?.webhookSecret) {
-      const provided = String(headerSecret || payload.secret || "").trim();
-      if (provided !== String(carrierCfg.webhookSecret).trim()) {
-        throw new ForbiddenException("Signature secret webhook invalide.");
+    let eventPayload: {
+      eventId?: string;
+      trackingNumber?: string;
+      orderReference?: string;
+      status: string;
+      note?: string;
+      codCollected?: boolean;
+    };
+    let eventKey: string | null = null;
+    if (!bypassSecretCheck) {
+      if (!carrierCfg?.isActive) {
+        throw new ForbiddenException("Les webhooks sont désactivés pour ce transporteur.");
       }
+      const configuredSecret = String(carrierCfg?.webhookSecret || "").trim();
+      if (!configuredSecret) {
+        throw new ForbiddenException(
+          "Webhook transporteur non sécurisé : configurez un secret HMAC dédié.",
+        );
+      }
+      if (!requestContext?.rawBody) {
+        throw new ForbiddenException("Le corps brut signé du webhook est indisponible.");
+      }
+      verifyCarrierWebhookSignature({
+        rawBody: requestContext.rawBody,
+        headers: requestContext.headers,
+        config: {
+          webhookSecret: configuredSecret,
+          signatureHeader: String(carrierCfg.signatureHeader || ""),
+          signaturePrefix: String(carrierCfg.signaturePrefix || ""),
+          signatureAlgorithm: carrierCfg.signatureAlgorithm,
+          signatureEncoding: carrierCfg.signatureEncoding,
+          signedPayloadFormat: carrierCfg.signedPayloadFormat,
+          timestampHeader: String(carrierCfg.timestampHeader || ""),
+          timestampUnit: carrierCfg.timestampUnit,
+          replayWindowSeconds: Number(carrierCfg.replayWindowSeconds),
+        },
+      });
+      eventPayload = extractCarrierWebhookFields(
+        payload,
+        carrierCfg.payloadMapping || {},
+      );
+      if (!eventPayload.eventId) {
+        throw new BadRequestException("Identifiant d’événement transporteur manquant.");
+      }
+      eventKey = await this.reserveCarrierWebhookEvent(
+        code,
+        eventPayload.eventId,
+      );
+      if (!eventKey) {
+        return { ok: true, duplicate: true, eventId: eventPayload.eventId };
+      }
+    } else {
+      const status = payload.status;
+      if (typeof status !== "string" || !status.trim()) {
+        throw new BadRequestException("Le statut du webhook simulé est requis.");
+      }
+      eventPayload = {
+        trackingNumber:
+          typeof payload.trackingNumber === "string"
+            ? payload.trackingNumber
+            : undefined,
+        orderReference:
+          typeof payload.orderReference === "string"
+            ? payload.orderReference
+            : undefined,
+        status,
+        note: typeof payload.note === "string" ? payload.note : undefined,
+        codCollected:
+          typeof payload.codCollected === "boolean"
+            ? payload.codCollected
+            : undefined,
+      };
     }
 
-    const mappedDeliveryStatus = this.normalizeCarrierStatus(payload.status);
+    try {
+    const mappedDeliveryStatus = this.normalizeCarrierStatus(eventPayload.status);
     const slipsRes = (await this.getSysConfig("deliverySlips")).value as any;
     const slips: any[] = Array.isArray(slipsRes) ? slipsRes : [];
 
-    const needleTracking = String(payload.trackingNumber || "")
+    const needleTracking = String(eventPayload.trackingNumber || "")
       .trim()
       .toLowerCase();
-    const needleOrder = String(payload.orderReference || "")
+    const needleOrder = String(eventPayload.orderReference || "")
       .trim()
       .replace(/^#/, "")
       .toLowerCase();
@@ -9250,8 +10033,8 @@ export class StorefrontCmsService {
         ...slip,
         status: mappedDeliveryStatus,
         isCodCollected:
-          payload.codCollected !== undefined
-            ? Boolean(payload.codCollected)
+          eventPayload.codCollected !== undefined
+            ? Boolean(eventPayload.codCollected)
             : mappedDeliveryStatus === "DELIVERED"
               ? true
               : slip.isCodCollected,
@@ -9260,8 +10043,8 @@ export class StorefrontCmsService {
             ? new Date().toISOString()
             : slip.deliveredAt,
         carrierLastNote:
-          payload.note ||
-          `Webhook ${carrierCfg?.name || code}: ${payload.status}`,
+          eventPayload.note ||
+          `Webhook ${carrierCfg?.name || code}: ${eventPayload.status}`,
       };
       return matchedSlip;
     });
@@ -9278,7 +10061,7 @@ export class StorefrontCmsService {
     let orderUpdated: string | null = null;
     const orderRefLookup = (
       matchedSlip?.orderReference ||
-      payload.orderReference ||
+      eventPayload.orderReference ||
       ""
     )
       .replace(/^#/, "")
@@ -9314,8 +10097,8 @@ export class StorefrontCmsService {
                 toStatus: orderTargetStatus as any,
                 changedBy: `Webhook ${carrierCfg?.name || code}`,
                 comment:
-                  payload.note ||
-                  `Mise à jour automatique transporteur (${payload.status})`,
+                  eventPayload.note ||
+                  `Mise à jour automatique transporteur (${eventPayload.status})`,
               },
             });
           });
@@ -9331,19 +10114,20 @@ export class StorefrontCmsService {
       carrierCode: code,
       carrierName: carrierCfg?.name || carrierCode,
       trackingNumber:
-        matchedSlip?.trackingNumber || payload.trackingNumber || "—",
+        matchedSlip?.trackingNumber || eventPayload.trackingNumber || "—",
       orderReference:
         orderUpdated ||
         matchedSlip?.orderReference ||
-        payload.orderReference ||
+        eventPayload.orderReference ||
         "—",
-      rawStatus: payload.status,
+      rawStatus: eventPayload.status,
       mappedStatus: mappedDeliveryStatus,
       note:
-        payload.note ||
+        eventPayload.note ||
         (bypassSecretCheck ? "Simulation Tableau de Bord" : "Webhook Externe"),
       matchedSlip: Boolean(matchedSlip),
       orderSynced: Boolean(orderUpdated),
+      eventId: eventPayload.eventId,
       receivedAt: new Date().toISOString(),
     };
     await this.updateSysConfig(
@@ -9358,6 +10142,12 @@ export class StorefrontCmsService {
       updatedSlip: matchedSlip,
       orderUpdated,
     };
+    } catch (error: unknown) {
+      if (eventKey) {
+        await this.prisma.settings.deleteMany({ where: { key: eventKey } });
+      }
+      throw error;
+    }
   }
 
   async sendOrderDeliveryDocuments(

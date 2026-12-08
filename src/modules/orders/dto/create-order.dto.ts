@@ -2,6 +2,7 @@ import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { Type } from "class-transformer";
 import {
   IsArray,
+  IsBoolean,
   IsEmail,
   IsEnum,
   IsInt,
@@ -162,6 +163,14 @@ export class CreateOrderDto {
   @IsString()
   @IsOptional()
   notes?: string;
+
+  @ApiPropertyOptional({
+    description: "Consentement explicite aux pixels marketing côté serveur",
+    default: false,
+  })
+  @IsBoolean()
+  @IsOptional()
+  marketingConsent?: boolean;
 
   @ApiPropertyOptional({ enum: OrderChannel, default: OrderChannel.ONLINE })
   @IsEnum(OrderChannel)

@@ -11,6 +11,7 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  MaxLength,
   Min,
   MinLength,
 } from 'class-validator';
@@ -397,9 +398,32 @@ export class TestMediaStorageDto {
 
 export class FlouciInitDto {
   @ApiProperty() @IsString() orderReference: string;
+  @ApiProperty({ description: 'Jeton de confirmation de commande remis lors de la création' })
+  @IsString()
+  orderToken: string;
   @ApiProperty() @Type(() => Number) @IsNumber() @Min(0.1) amountTnd: number;
   @ApiPropertyOptional() @IsOptional() @IsString() successUrl?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() failUrl?: string;
+}
+
+export class FlouciVerifyDto {
+  @ApiProperty()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(100)
+  orderReference: string;
+
+  @ApiProperty({ description: 'Jeton de confirmation remis lors de la création de commande' })
+  @IsString()
+  @MinLength(1)
+  @MaxLength(256)
+  orderToken: string;
+
+  @ApiProperty({ description: 'Identifiant de paiement Flouci à vérifier côté serveur' })
+  @IsString()
+  @MinLength(1)
+  @MaxLength(256)
+  paymentId: string;
 }
 
 export class SendDeliveryDocumentsDto {
