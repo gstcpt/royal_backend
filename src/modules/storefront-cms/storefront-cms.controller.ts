@@ -1103,6 +1103,20 @@ export class StorefrontCmsController {
     return this.service.logVisitorConsent(body || {}, String(req?.headers?.['user-agent'] || ''));
   }
 
+  @Public()
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
+  @Post('public-stock-alert')
+  @ApiOperation({ summary: 'Enregistrer une alerte retour en stock (WhatsApp / Email)' })
+  registerStockAlert(@Body() body: Record<string, any>) {
+    return this.service.registerStockAlert(body || {});
+  }
+
+  @Get('stock-alerts')
+  @ApiOperation({ summary: 'Lister les demandes d’alerte retour en stock' })
+  getStockAlerts() {
+    return this.service.getStockAlerts();
+  }
+
   @Post('stock-lifecycle/apply')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)

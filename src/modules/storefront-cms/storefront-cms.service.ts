@@ -7420,6 +7420,7 @@ export class StorefrontCmsService {
         "treasuryAccounts",
         "accountingEntries",
         "consentLogs",
+        "stockAlerts",
       ].includes(key)
     ) {
       return [];
@@ -7452,6 +7453,13 @@ export class StorefrontCmsService {
           dashboardCommandPalette: { enabled: true },
           ordersQuickProgression: { enabled: true, showPrintShortcut: true },
           cmsSplitPreview: { enabled: true, defaultDevice: "desktop" },
+          stickyMobileAtcBar: { enabled: true, buttonLabel: "Ajouter", quickOrderLabel: "Commander" },
+          quickViewModal: { enabled: true },
+          deliveryFeeEstimator: { enabled: true, defaultFeeTnd: 7, freeThresholdTnd: 150, etaLabel: "24–48h" },
+          backInStockAlert: { enabled: true, buttonLabel: "Me prévenir dès le retour en stock", channel: "whatsapp_or_email" },
+          quickPrintShortcuts: { enabled: true, enableCtrlP: true },
+          topbarAlertBadge: { enabled: true, lowStockThreshold: 10 },
+          savedFilterPresets: { enabled: true },
         },
       };
     }
@@ -9169,12 +9177,13 @@ export class StorefrontCmsService {
     const growth = (growthRes?.value || this.getExtendedSysConfigDefault("growthHub")) as any;
     const welcomePopup = (popupRes?.value || this.getExtendedSysConfigDefault("welcomePopup")) as any;
     const consentSettings = (consentRes?.value || this.getExtendedSysConfigDefault("consentSettings")) as any;
+    const defaultUx = (this.getExtendedSysConfigDefault("growthHub") as any).ux;
     return {
       welcomePopup,
       consentSettings,
       marketing: growth?.marketing || {},
       seo: growth?.seo || {},
-      ux: growth?.ux || (this.getExtendedSysConfigDefault("growthHub") as any).ux,
+      ux: { ...defaultUx, ...(growth?.ux || {}) },
     };
   }
 
@@ -9211,6 +9220,38 @@ export class StorefrontCmsService {
     const nextLogs = [entry, ...currentLogs].slice(0, 1000);
     await this.updateSysConfig("consentLogs", nextLogs, "PUBLIC_VISITOR");
     return { ok: true, id: entry.id };
+  }
+
+  async registerStockAlert(payload: Record<string, any>) {
+    const contact = String(payload?.contact || "").trim().slice(0, 120);
+    const productId = String(payload?.productId || "").trim().slice(0, 80);
+    const productName = String(payload?.productName || "").trim().slice(0, 180);
+    const sku = String(payload?.sku || "").trim().slice(0, 80);
+    const variantName = String(payload?.variantName || "").trim().slice(0, 120);
+    if (!contact || !productId) {
+      return { ok: false, message: "Contact et article requis." };
+    }
+    const existing = Array.isArray((await this.getSysConfig("stockAlerts"))?.value)
+      ? ((await this.getSysConfig("stockAlerts")).value as any[])
+      : [];
+    const entry = {
+      id: `stk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      contact,
+      productId,
+      productName,
+      sku,
+      variantName,
+      status: "WAITING",
+      createdAt: new Date().toISOString(),
+    };
+    const nextAlerts = [entry, ...existing].slice(0, 500);
+    await this.updateSysConfig("stockAlerts", nextAlerts, "PUBLIC_VISITOR");
+    return { ok: true, id: entry.id };
+  }
+
+  async getStockAlerts() {
+    const res = await this.getSysConfig("stockAlerts");
+    return Array.isArray(res?.value) ? res.value : [];
   }
 
   async applyStockLifecycle(

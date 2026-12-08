@@ -31,20 +31,20 @@ export class OrderItemInputDto {
 }
 
 export class AddressInputDto {
-  @ApiProperty({ example: "Amine" })
+  @ApiPropertyOptional({ example: "Amine" })
   @IsString()
-  @IsNotEmpty()
-  firstName: string;
+  @IsOptional()
+  firstName?: string;
 
-  @ApiProperty({ example: "Ben Salem" })
+  @ApiPropertyOptional({ example: "Ben Salem" })
   @IsString()
-  @IsNotEmpty()
-  lastName: string;
+  @IsOptional()
+  lastName?: string;
 
-  @ApiProperty({ example: "+216 98 123 456" })
+  @ApiPropertyOptional({ example: "+216 98 123 456" })
   @IsString()
-  @IsNotEmpty()
-  phone: string;
+  @IsOptional()
+  phone?: string;
 
   @ApiPropertyOptional({ example: "15 Rue des Orangers" })
   @IsString()
@@ -56,15 +56,15 @@ export class AddressInputDto {
   @IsOptional()
   street2?: string;
 
-  @ApiProperty({ example: "La Marsa" })
+  @ApiPropertyOptional({ example: "La Marsa" })
   @IsString()
-  @IsNotEmpty()
-  city: string;
+  @IsOptional()
+  city?: string;
 
-  @ApiProperty({ example: "Tunis" })
+  @ApiPropertyOptional({ example: "Tunis" })
   @IsString()
-  @IsNotEmpty()
-  state: string;
+  @IsOptional()
+  state?: string;
 
   @ApiPropertyOptional({ example: "2070" })
   @IsString()
@@ -83,17 +83,20 @@ export class GuestInfoDto {
   @IsEmail()
   email?: string;
 
-  @ApiProperty({ example: "Amine" })
+  @ApiPropertyOptional({ example: "Amine" })
   @IsString()
-  firstName: string;
+  @IsOptional()
+  firstName?: string;
 
-  @ApiProperty({ example: "Ben Salem" })
+  @ApiPropertyOptional({ example: "Ben Salem" })
   @IsString()
-  lastName: string;
+  @IsOptional()
+  lastName?: string;
 
-  @ApiProperty({ example: "+216 98 123 456" })
+  @ApiPropertyOptional({ example: "+216 98 123 456" })
   @IsString()
-  phone: string;
+  @IsOptional()
+  phone?: string;
 
   @ApiPropertyOptional({
     description: "Champs dynamiques configurés par l’administrateur",
