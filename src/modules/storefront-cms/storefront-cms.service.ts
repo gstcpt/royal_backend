@@ -7446,7 +7446,7 @@ export class StorefrontCmsService {
           qrTicketReferral: { enabled: false, rewardAmountTnd: 15, validityDays: 30 },
         },
         ux: {
-          miniCartDrawer: { enabled: true, freeShippingThresholdTnd: 150 },
+          miniCartDrawer: { enabled: true, freeShippingThresholdTnd: 499 },
           mobileTopSearch: { enabled: true, placeholder: "Rechercher un article, SKU..." },
           recentlyViewedStrip: { enabled: true, maxItems: 4, title: "Récemment consultés" },
           whatsappQuickOrder: { enabled: true, phoneNumber: "+21648091914", buttonLabel: "Commander / Question via WhatsApp", messageTemplate: "Bonjour Royal, je suis intéressé par : {name} (SKU: {sku}) - {variant} à {price}" },
@@ -7455,7 +7455,7 @@ export class StorefrontCmsService {
           cmsSplitPreview: { enabled: true, defaultDevice: "desktop" },
           stickyMobileAtcBar: { enabled: true, buttonLabel: "Ajouter", quickOrderLabel: "Commander" },
           quickViewModal: { enabled: true },
-          deliveryFeeEstimator: { enabled: true, defaultFeeTnd: 7, freeThresholdTnd: 150, etaLabel: "24–48h" },
+          deliveryFeeEstimator: { enabled: true, defaultFeeTnd: 8, freeThresholdTnd: 499, etaLabel: "24–48h" },
           backInStockAlert: { enabled: true, buttonLabel: "Me prévenir dès le retour en stock", channel: "whatsapp_or_email" },
           quickPrintShortcuts: { enabled: true, enableCtrlP: true },
           topbarAlertBadge: { enabled: true, lowStockThreshold: 10 },
@@ -8527,6 +8527,36 @@ export class StorefrontCmsService {
     return result;
   }
 
+  async isViewDelegatedForUser(user: any, viewPath: string): Promise<boolean> {
+    const rawRoles = Array.isArray(user?.roles)
+      ? user.roles
+          .map((r: any) => (typeof r === "string" ? r : r?.role || r?.name))
+          .filter(Boolean)
+      : [user?.role].filter(Boolean);
+    const roles = rawRoles.map((r: any) => String(r).toUpperCase());
+    if (roles.includes("ROOT")) return true;
+    const [visRes, rvRes] = await Promise.all([
+      this.getSysConfig("visibility"),
+      this.getSysConfig("roleViews"),
+    ]);
+    const visArr = Array.isArray(visRes?.value) ? visRes.value : [];
+    const visItem = visArr.find((v: any) => v?.key === viewPath);
+    if (!visItem || visItem.visibility !== "PUBLIC") {
+      return false;
+    }
+    const rvObj = (rvRes?.value && typeof rvRes.value === "object" ? rvRes.value : {}) as Record<string, string[]>;
+    return roles.some((r) => Array.isArray(rvObj[r]) && rvObj[r].includes(viewPath));
+  }
+
+  async assertViewDelegatedOrRoot(user: any, viewPath: string): Promise<void> {
+    const allowed = await this.isViewDelegatedForUser(user, viewPath);
+    if (!allowed) {
+      throw new ForbiddenException(
+        `Accès refusé : la vue ${viewPath} doit être publique et assignée à votre rôle par ROOT.`,
+      );
+    }
+  }
+
   async assertSysConfigAccess(
     user: any,
     key: string,
@@ -8555,11 +8585,7 @@ export class StorefrontCmsService {
       "systemFailures",
       "visibility",
       "roleViews",
-      "growthHub",
-      "welcomePopup",
-      "consentSettings",
       "consentLogs",
-      "formsConfig",
     ]);
     const rootOnlyWriteKeys = new Set([
       ...rootOnlyReadKeys,
@@ -8570,6 +8596,16 @@ export class StorefrontCmsService {
       throw new ForbiddenException(
         "Seul le compte ROOT peut accéder à cette configuration système sensible.",
       );
+    }
+
+    const viewDelegatedKeys: Record<string, string> = {
+      formsConfig: "/dashboard/root/forms",
+      growthHub: "/dashboard/root/growth-hub",
+      welcomePopup: "/dashboard/root/consent-popups",
+      consentSettings: "/dashboard/root/consent-popups",
+    };
+    if (viewDelegatedKeys[key]) {
+      await this.assertViewDelegatedOrRoot(user, viewDelegatedKeys[key]);
     }
 
     const rolePerms = await this.prisma.rolePermission.findMany({
@@ -8759,6 +8795,10 @@ export class StorefrontCmsService {
         read: ["settings:read", "translations:read"],
         write: ["settings:update", "translations:update"],
       },
+      formsConfig: { read: ["settings:read"], write: ["settings:update"] },
+      growthHub: { read: ["settings:read"], write: ["settings:update"] },
+      welcomePopup: { read: ["settings:read"], write: ["settings:update"] },
+      consentSettings: { read: ["settings:read"], write: ["settings:update"] },
     };
 
     const rule = permMap[key];

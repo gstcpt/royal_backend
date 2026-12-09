@@ -9,6 +9,7 @@ import { CreateRoleDto } from './dto/create-role.dto';
 import { UpdateRoleDto } from './dto/update-role.dto';
 import { AssignPermissionsDto } from './dto/assign-permissions.dto';
 import { SystemRole } from '@royal/shared-types';
+import { invalidateAllRbacCaches } from '../auth/strategies/jwt.strategy';
 
 @Injectable()
 export class RolesService {
@@ -170,6 +171,7 @@ export class RolesService {
       }
     });
 
+    invalidateAllRbacCaches();
     return this.findById(id);
   }
 
@@ -245,6 +247,7 @@ export class RolesService {
       }
     });
 
+    invalidateAllRbacCaches();
     return this.findById(id);
   }
 }

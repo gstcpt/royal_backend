@@ -63,7 +63,6 @@ export class DeliveriesController {
   @ApiBearerAuth('JWT-auth')
   @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
   @Put('settings')
-  @Roles(SystemRole.ROOT, SystemRole.SUPER_ADMIN, SystemRole.WEBSITE_MANAGER)
   @Permissions('settings.update|deliveries.manage')
   @ApiOperation({ summary: 'Mettre à jour la configuration système livraison, distances et transferts' })
   updateSettings(@Body() body: any) {

@@ -609,22 +609,28 @@ export class StorefrontCmsController {
 
   @Patch('cms/identity')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RootOnlyGuard)
-  updateCmsIdentity(@Body() dto: UpdateCmsIdentityDto, @Req() req: any) {
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
+  @Permissions('crm_brand:update')
+  async updateCmsIdentity(@Body() dto: UpdateCmsIdentityDto, @Req() req: any) {
+    await this.service.assertViewDelegatedOrRoot(req.user, '/dashboard/root/storefront/info');
     return this.service.updateCmsIdentity(dto, req.user?.email);
   }
 
   @Patch('cms/layout')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RootOnlyGuard)
-  updateCmsLayout(@Body() dto: UpdateCmsLayoutDto, @Req() req: any) {
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
+  @Permissions('crm_layout:update')
+  async updateCmsLayout(@Body() dto: UpdateCmsLayoutDto, @Req() req: any) {
+    await this.service.assertViewDelegatedOrRoot(req.user, '/dashboard/root/storefront/layouts');
     return this.service.updateCmsLayout(dto, req.user?.email);
   }
 
   @Patch('cms/views')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RootOnlyGuard)
-  updateCmsViews(@Body() dto: UpdateCmsViewsDto, @Req() req: any) {
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
+  @Permissions('crm_views:update')
+  async updateCmsViews(@Body() dto: UpdateCmsViewsDto, @Req() req: any) {
+    await this.service.assertViewDelegatedOrRoot(req.user, '/dashboard/root/storefront/views');
     return this.service.updateCmsViews(dto, req.user?.email);
   }
 
@@ -744,9 +750,11 @@ export class StorefrontCmsController {
 
   @Post('cms/email-templates/:id/reset-default')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RootOnlyGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
+  @Permissions('email_templates:update')
   @ApiOperation({ summary: 'Restaurer un modèle par défaut FR/AR Light Luxury' })
-  resetEmailTemplateDefault(@Param('id') id: string) {
+  async resetEmailTemplateDefault(@Param('id') id: string, @Req() req: any) {
+    await this.service.assertViewDelegatedOrRoot(req.user, '/dashboard/root/email-templates');
     return this.service.resetEmailTemplateDefault(id);
   }
 
@@ -760,15 +768,19 @@ export class StorefrontCmsController {
 
   @Post('cms/email-templates')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RootOnlyGuard)
-  createEmailTemplate(@Body() dto: UpsertEmailTemplateDto) {
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
+  @Permissions('email_templates:create')
+  async createEmailTemplate(@Body() dto: UpsertEmailTemplateDto, @Req() req: any) {
+    await this.service.assertViewDelegatedOrRoot(req.user, '/dashboard/root/email-templates');
     return this.service.upsertEmailTemplate(null, dto);
   }
 
   @Patch('cms/email-templates/:id')
   @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, RootOnlyGuard)
-  updateEmailTemplate(@Param('id') id: string, @Body() dto: Partial<UpsertEmailTemplateDto>) {
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
+  @Permissions('email_templates:update')
+  async updateEmailTemplate(@Param('id') id: string, @Body() dto: Partial<UpsertEmailTemplateDto>, @Req() req: any) {
+    await this.service.assertViewDelegatedOrRoot(req.user, '/dashboard/root/email-templates');
     return this.service.upsertEmailTemplate(id, dto);
   }
 

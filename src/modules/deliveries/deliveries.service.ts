@@ -127,7 +127,7 @@ export class DeliveriesService implements OnModuleInit {
     }
 
     const defaultMethod = dto.defaultMethod || DeliveryCalculationMethod.DISTANCE;
-    const fixedPrice = Math.max(0, Number(dto.fixedPrice ?? 7));
+    const fixedPrice = Math.max(0, Number(dto.fixedPrice ?? 8));
     const methodRules = this.normalizeMethodRules(dto.methods, defaultMethod, fixedPrice);
 
     const created = await this.prisma.deliveryCompany.create({
@@ -173,6 +173,23 @@ export class DeliveriesService implements OnModuleInit {
     const defaultMethod = dto.defaultMethod || existing.defaultMethod;
     const fixedPrice =
       dto.fixedPrice !== undefined ? Math.max(0, Number(dto.fixedPrice)) : Number(existing.fixedPrice);
+    const nextCode =
+      dto.code !== undefined
+        ? dto.code
+            .trim()
+            .toUpperCase()
+            .replace(/[^A-Z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+        : undefined;
+    if (nextCode) {
+      const codeConflict = await this.prisma.deliveryCompany.findFirst({
+        where: { code: nextCode, id: { not: id } },
+        select: { id: true },
+      });
+      if (codeConflict) {
+        throw new BadRequestException(`Le code société ${nextCode} existe déjà.`);
+      }
+    }
 
     const updated = await this.prisma.$transaction(async (tx) => {
       if (dto.isActive === false) {
@@ -184,14 +201,7 @@ export class DeliveriesService implements OnModuleInit {
         where: { id },
         data: {
           ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
-          ...(dto.code !== undefined
-            ? {
-                code: dto.code
-                  .trim()
-                  .toUpperCase()
-                  .replace(/[^A-Z0-9]+/g, '-'),
-              }
-            : {}),
+          ...(nextCode ? { code: nextCode } : {}),
           ...(dto.phone !== undefined ? { phone: dto.phone?.trim() || null } : {}),
           ...(dto.email !== undefined ? { email: dto.email?.trim() || null } : {}),
           ...(dto.logoUrl !== undefined ? { logoUrl: dto.logoUrl?.trim() || null } : {}),
@@ -613,7 +623,7 @@ export class DeliveriesService implements OnModuleInit {
   }
 
   private async lockActiveDeliveryCompanySet(tx: Prisma.TransactionClient) {
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext('royal.delivery-company-active-invariant'))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('royal.delivery-company-active-invariant'))`;
   }
 
   private async ensureAnotherActiveDeliveryCompany(

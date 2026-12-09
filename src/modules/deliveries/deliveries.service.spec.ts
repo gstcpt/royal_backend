@@ -9,9 +9,17 @@ describe("DeliveriesService active company minimum", () => {
 
   beforeEach(() => {
     tx = {
-      $queryRaw: jest.fn().mockResolvedValue([]),
+      $executeRaw: jest.fn().mockResolvedValue(0),
       deliveryCompany: {
         findUnique: jest.fn().mockResolvedValue(activeCompany),
+        findUniqueOrThrow: jest.fn().mockResolvedValue({
+          ...activeCompany,
+          defaultMethod: "FIXED",
+          fixedPrice: 8,
+          pricingMethods: [],
+          _count: { deliveries: 0, orders: 0 },
+        }),
+        findFirst: jest.fn().mockResolvedValue(null),
         count: jest.fn().mockResolvedValue(1),
         update: jest.fn().mockResolvedValue({
           ...activeCompany,
@@ -19,6 +27,10 @@ describe("DeliveriesService active company minimum", () => {
           pricingMethods: [],
           _count: { deliveries: 0, orders: 0 },
         }),
+      },
+      deliveryCompanyMethod: {
+        upsert: jest.fn().mockResolvedValue({}),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       },
     };
     prisma = {
@@ -33,6 +45,7 @@ describe("DeliveriesService active company minimum", () => {
       BadRequestException,
     );
 
+    expect(tx.$executeRaw).toHaveBeenCalled();
     expect(tx.deliveryCompany.update).not.toHaveBeenCalled();
   });
 
@@ -41,9 +54,30 @@ describe("DeliveriesService active company minimum", () => {
 
     const updated = await service.toggleCompanyActive(activeCompany.id);
 
+    expect(tx.$executeRaw).toHaveBeenCalled();
     expect(updated.isActive).toBe(false);
     expect(tx.deliveryCompany.update).toHaveBeenCalledWith(
       expect.objectContaining({ data: { isActive: false } }),
     );
+  });
+
+  it("updates an inactive carrier without 500 error when using $executeRaw advisory lock", async () => {
+    tx.deliveryCompany.findUnique.mockResolvedValue({
+      id: "royal-id",
+      isActive: false,
+      defaultMethod: "DISTANCE",
+      fixedPrice: 9,
+      pricingMethods: [],
+    });
+
+    const updated = await service.updateCompany("royal-id", {
+      isActive: false,
+      defaultMethod: "FIXED" as any,
+      fixedPrice: 8,
+    });
+
+    expect(tx.$executeRaw).toHaveBeenCalled();
+    expect(updated.defaultMethod).toBe("FIXED");
+    expect(updated.fixedPrice).toBe(8);
   });
 });
