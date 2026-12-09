@@ -378,7 +378,7 @@ async function main() {
     },
     {
       key: "branding.app_logo_url",
-      value: "/images/royal-logo.svg",
+      value: "/images/royal-logo.jpg",
       group: "branding",
     },
     {
