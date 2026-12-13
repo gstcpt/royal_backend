@@ -560,6 +560,15 @@ export class DeliveriesService implements OnModuleInit {
             guestName: true,
             guestPhone: true,
             customer: { select: { firstName: true, lastName: true, phone: true } },
+            items: {
+              select: {
+                id: true,
+                variantId: true,
+                productName: true,
+                sku: true,
+                quantity: true,
+              },
+            },
           },
         },
       },

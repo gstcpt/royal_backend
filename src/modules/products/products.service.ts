@@ -970,7 +970,7 @@ export class ProductsService {
           categoryId: createProductDto.categoryId,
           brandId: createProductDto.brandId || null,
           supplierId: createProductDto.supplierId || null,
-          basePrice: toDecimal(createProductDto.basePrice),
+          basePrice: toDecimal(createProductDto.basePrice ?? 0),
           sellingPrice: toDecimal(createProductDto.sellingPrice),
           discountPrice: createProductDto.discountPrice
             ? toDecimal(createProductDto.discountPrice)
@@ -1160,9 +1160,10 @@ export class ProductsService {
         categoryId: updateProductDto.categoryId,
         brandId: updateProductDto.brandId,
         supplierId: updateProductDto.supplierId,
-        basePrice: updateProductDto.basePrice
-          ? toDecimal(updateProductDto.basePrice)
-          : undefined,
+        basePrice:
+          updateProductDto.basePrice !== undefined
+            ? toDecimal(updateProductDto.basePrice ?? 0)
+            : undefined,
         sellingPrice: updateProductDto.sellingPrice
           ? toDecimal(updateProductDto.sellingPrice)
           : undefined,
@@ -1480,9 +1481,14 @@ export class ProductsService {
       if (!includeOos && totalStock <= 0) continue;
 
       const primaryVar = (p.variants || [])[0] as any;
-      const basePrice = Number(primaryVar?.sellingPrice || p.basePrice || 0);
-      const promoPrice = primaryVar?.promoPrice ? Number(primaryVar.promoPrice) : 0;
-      const hasPromo = promoPrice > 0 && promoPrice < basePrice;
+      const sellingPrice = Number(primaryVar?.sellingPrice || p.sellingPrice || 0);
+      const promoRaw =
+        p.discountPrice != null
+          ? Number(p.discountPrice)
+          : primaryVar?.promoPrice
+            ? Number(primaryVar.promoPrice)
+            : 0;
+      const hasPromo = promoRaw > 0 && promoRaw < sellingPrice;
 
       const rawImg = p.images?.[0]?.url || '/images/royal-logo.jpg';
       const imageLink = rawImg.startsWith('http')
@@ -1498,8 +1504,8 @@ export class ProductsService {
           escapeCsvCell(desc),
           escapeCsvCell(totalStock > 0 ? 'in stock' : 'out of stock'),
           'new',
-          escapeCsvCell(`${basePrice.toFixed(3)} ${currency}`),
-          hasPromo ? escapeCsvCell(`${promoPrice.toFixed(3)} ${currency}`) : '',
+          escapeCsvCell(`${sellingPrice.toFixed(3)} ${currency}`),
+          hasPromo ? escapeCsvCell(`${promoRaw.toFixed(3)} ${currency}`) : '',
           escapeCsvCell(`${baseOrigin}/articles/${p.slug}`),
           escapeCsvCell(imageLink),
           escapeCsvCell(p.brand?.name || 'Royal'),

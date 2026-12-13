@@ -10,11 +10,12 @@ import { InventoryService } from "../inventory/inventory.service";
 import { CouponsService } from "../coupons/coupons.service";
 import { DeliveriesService } from "../deliveries/deliveries.service";
 import { allocateSystemDocumentReference } from "../deliveries/delivery-pricing.helper";
+import { syncOrderErpDocuments } from "./order-erp-cascade.helper";
 import {
   generateOrderProofToken,
   verifyOrderProofToken,
 } from "../../common/utils/security.util";
-import { sendMetaCapiEvent } from "../storefront-cms/utils/meta-capi.helper";
+import { dispatchConfirmedOrderMetaPurchase } from "../storefront-cms/utils/meta-capi.helper";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import { QueryOrdersDto } from "./dto/query-orders.dto";
 import { OrderChannel, OrderStatus, PaymentMethod } from "@royal/shared-types";
@@ -40,7 +41,7 @@ export class OrdersService {
   async create(
     dto: CreateOrderDto,
     userId?: string,
-    reqCtx?: { clientIp?: string; userAgent?: string; refererUrl?: string },
+    reqCtx?: { clientIp?: string; userAgent?: string; refererUrl?: string; fbp?: string; fbc?: string },
   ) {
     if (!dto.items || dto.items.length === 0) {
       throw new BadRequestException("Le panier de commande est vide.");
@@ -664,36 +665,30 @@ export class OrdersService {
       };
     });
 
-    void (async () => {
-      if (dto.marketingConsent !== true) return;
-      try {
-        const [pixSetting, cust] = await Promise.all([
-          this.prisma.settings.findUnique({ where: { key: "sys.marketingPixels" } }),
-          this.prisma.customer.findUnique({
-            where: { id: createdOrder.customerId },
-            select: { email: true, phone: true, firstName: true, lastName: true },
-          }),
-        ]);
-        const pixCfg = pixSetting?.value ? JSON.parse(pixSetting.value) : null;
-        await sendMetaCapiEvent(pixCfg, {
-          eventName: "Purchase",
-          eventId: `purchase_${createdOrder.reference}`,
-          eventSourceUrl: reqCtx?.refererUrl,
-          clientIp: reqCtx?.clientIp,
-          userAgent: reqCtx?.userAgent,
-          email: dto.guestInfo?.email || cust?.email,
-          phone: dto.guestInfo?.phone || cust?.phone || undefined,
-          firstName: dto.guestInfo?.firstName || cust?.firstName || undefined,
-          lastName: dto.guestInfo?.lastName || cust?.lastName || undefined,
-          value: Number(createdOrder.totalAmount),
-          currency: "TND",
-          contentIds: itemsToSnapshot.map((it) => it.productId),
-          orderId: createdOrder.reference,
-        });
-      } catch {
-        // Non-blocking telemetry failure must never break order creation
-      }
-    })();
+    // Persist browser matching context; the Meta "Purchase" is sent later, server-side, only when
+    // staff CONFIRMS the order (real sale) — see sendMetaPurchaseIfConfirmed().
+    try {
+      const prevGd = ((createdOrder as any).guestData || {}) as Record<string, any>;
+      await this.prisma.order.update({
+        where: { id: createdOrder.id },
+        data: {
+          guestData: {
+            ...(prevGd && typeof prevGd === "object" ? prevGd : {}),
+            metaCtx: {
+              clientIp: reqCtx?.clientIp || null,
+              userAgent: reqCtx?.userAgent || null,
+              sourceUrl: reqCtx?.refererUrl || null,
+              fbp: reqCtx?.fbp || null,
+              fbc: reqCtx?.fbc || null,
+              marketingConsent: dto.marketingConsent === true,
+              capturedAt: new Date().toISOString(),
+            },
+          } as any,
+        },
+      });
+    } catch {
+      // Non-blocking
+    }
 
     return {
       ...createdOrder,
@@ -1168,7 +1163,7 @@ export class OrdersService {
       updateData.cancelledAt = new Date();
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const finalUpdated = await this.prisma.$transaction(async (tx) => {
       // If cancelled, restore physical stock to default warehouse
       if (newStatus === OrderStatus.CANCELLED) {
         const defaultWh = await tx.warehouse.findFirst({
@@ -1255,23 +1250,39 @@ export class OrdersService {
           .catch(() => null);
       }
 
-      return updated;
+      await syncOrderErpDocuments(tx, updated.id, {
+        oldStatus,
+        newStatus,
+        operatorName: changedBy,
+        inventoryService: this.inventoryService,
+      });
+
+      const reloaded = await tx.order.findUnique({
+        where: { id: order.id },
+        include: {
+          statusHistory: { orderBy: { createdAt: "desc" } },
+          items: true,
+          customer: true,
+          payments: { orderBy: { createdAt: "desc" } },
+          delivery: { include: { company: true } },
+          invoices: true,
+        },
+      });
+
+      return reloaded || updated;
     });
 
-    const finalUpdated = await this.prisma.order.findUnique({
-      where: { id: order.id },
-      include: { statusHistory: { orderBy: { createdAt: "desc" } }, items: true, customer: true },
-    });
-    if (
-      finalUpdated &&
-      (newStatus === OrderStatus.CONFIRMED ||
-        newStatus === OrderStatus.READY_FOR_SHIPMENT ||
-        newStatus === OrderStatus.SHIPPED ||
-        newStatus === OrderStatus.DELIVERED)
-    ) {
-      await this.appendAutoStockOut(finalUpdated, changedBy);
-    }
-    return finalUpdated || order;
+    void this.sendMetaPurchaseIfConfirmed(order.id).catch(() => null);
+
+    return finalUpdated;
+  }
+
+  /**
+   * Sends exactly one Meta CAPI "Purchase" per order, only once it reaches CONFIRMED (or beyond).
+   * Idempotent via guestData.metaPurchaseSentAt + stable event_id `purchase_<REF>`.
+   */
+  async sendMetaPurchaseIfConfirmed(orderId: string) {
+    return dispatchConfirmedOrderMetaPurchase(this.prisma, orderId);
   }
 
   async trackGuestOrder(reference?: string, emailOrPhone?: string) {

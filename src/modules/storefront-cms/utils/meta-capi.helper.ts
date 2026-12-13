@@ -16,6 +16,15 @@ export interface MetaCapiEventInput {
   contentName?: string;
   orderId?: string;
   testEventCodeOverride?: string;
+  fbp?: string;
+  fbc?: string;
+  externalId?: string;
+  city?: string;
+  state?: string;
+  zip?: string;
+  country?: string;
+  numItems?: number;
+  contents?: Array<{ id: string; quantity: number; item_price?: number }>;
 }
 
 export interface MetaCapiDispatchResult {
@@ -65,8 +74,11 @@ function sha256Normalized(value?: string | null): string | undefined {
 }
 
 function normalizePhoneHash(phone?: string | null): string | undefined {
-  const digits = String(phone || '').replace(/\D+/g, '');
+  let digits = String(phone || '').replace(/\D+/g, '');
   if (!digits) return undefined;
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
   const withCountry = digits.length === 8 ? `216${digits}` : digits;
   return crypto.createHash('sha256').update(withCountry).digest('hex');
 }
@@ -105,6 +117,19 @@ export async function sendMetaCapiEvent(
   if (input.userAgent) {
     userData.client_user_agent = input.userAgent.slice(0, 500);
   }
+  const normGeo = (v?: string) => String(v || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+  const ct = normGeo(input.city);
+  const st = normGeo(input.state);
+  const zp = String(input.zip || '').replace(/\s+/g, '').toLowerCase();
+  const country = normGeo(input.country || 'tn').slice(0, 2) || 'tn';
+  if (ct) userData.ct = [crypto.createHash('sha256').update(ct).digest('hex')];
+  if (st) userData.st = [crypto.createHash('sha256').update(st).digest('hex')];
+  if (zp) userData.zp = [crypto.createHash('sha256').update(zp).digest('hex')];
+  userData.country = [crypto.createHash('sha256').update(country).digest('hex')];
+  const xid = sha256Normalized(input.externalId);
+  if (xid) userData.external_id = [xid];
+  if (input.fbp && /^fb\.\d\.\d+\./.test(input.fbp)) userData.fbp = input.fbp;
+  if (input.fbc && /^fb\.\d\.\d+\./.test(input.fbc)) userData.fbc = input.fbc;
 
   const customData: Record<string, any> = {};
   if (input.value !== undefined && Number.isFinite(Number(input.value))) {
@@ -121,12 +146,24 @@ export async function sendMetaCapiEvent(
   if (input.orderId) {
     customData.order_id = String(input.orderId);
   }
+  if (Array.isArray(input.contents) && input.contents.length > 0) {
+    customData.contents = input.contents.slice(0, 50);
+    customData.num_items = input.numItems ?? input.contents.reduce((s, c) => s + Number(c.quantity || 0), 0);
+  }
 
-  const fallbackOrigin = String(cfg.canonicalBaseUrl || '').trim().replace(/\/+$/, '');
-  const eventSourceUrl =
-    input.eventSourceUrl && /^https?:\/\//i.test(input.eventSourceUrl)
-      ? input.eventSourceUrl
-      : fallbackOrigin || undefined;
+  // event_source_url must ALWAYS be on the shop domain (never fb.com / l.facebook.com referers)
+  const fallbackOrigin = String(cfg.canonicalBaseUrl || 'https://royalelectro.tn').trim().replace(/\/+$/, '');
+  let eventSourceUrl: string | undefined = fallbackOrigin || undefined;
+  if (input.eventSourceUrl && /^https?:\/\//i.test(input.eventSourceUrl)) {
+    try {
+      const u = new URL(input.eventSourceUrl);
+      const shopHost = new URL(fallbackOrigin).host.replace(/^www\./, '');
+      if (u.host.replace(/^www\./, '') === shopHost) eventSourceUrl = u.toString();
+      else eventSourceUrl = `${fallbackOrigin}${u.pathname.startsWith('/articles') || u.pathname.startsWith('/checkout') ? u.pathname : '/'}`;
+    } catch {
+      // keep fallback origin
+    }
+  }
 
   const eventPayload: Record<string, any> = {
     event_name: input.eventName,
@@ -170,4 +207,137 @@ export async function sendMetaCapiEvent(
       error: err?.message || 'Meta CAPI network timeout',
     };
   }
+}
+
+const REAL_CONFIRMED_SALE_STATUSES = new Set<string>([
+  'CONFIRMED',
+  'PROCESSING',
+  'PREPARING',
+  'READY_FOR_SHIPMENT',
+  'SHIPPED',
+  'OUT_FOR_DELIVERY',
+  'DELIVERED',
+]);
+
+/**
+ * Idempotently dispatches a Meta CAPI "Purchase" event and internal PURCHASE TrafficEvent
+ * ONLY once an order has reached CONFIRMED (or beyond), never on unconfirmed PENDING orders.
+ */
+export async function dispatchConfirmedOrderMetaPurchase(
+  prisma: any,
+  orderId: string,
+): Promise<MetaCapiDispatchResult | null> {
+  const o: any = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: { items: true, customer: true },
+  });
+  if (!o || !REAL_CONFIRMED_SALE_STATUSES.has(String(o.status)) || o.isDeleted) {
+    return null;
+  }
+
+  const gd = (o.guestData && typeof o.guestData === 'object' ? o.guestData : {}) as Record<string, any>;
+  if (gd.metaPurchaseSentAt) {
+    return null;
+  }
+
+  const ctx = gd.metaCtx || {};
+  const [consentRow, pixSetting] = await Promise.all([
+    prisma.settings.findUnique({ where: { key: 'sys.consentSettings' } }),
+    prisma.settings.findUnique({ where: { key: 'sys.marketingPixels' } }),
+  ]);
+
+  let consentCfg: Record<string, any> = {};
+  try {
+    consentCfg = consentRow?.value ? JSON.parse(consentRow.value) : {};
+  } catch {
+    consentCfg = {};
+  }
+  const bannerActive =
+    consentCfg?.enabled !== false &&
+    consentCfg?.functions?.blockPixelsUntilConsent !== false;
+  if (bannerActive && ctx.marketingConsent === false) {
+    return null;
+  }
+
+  let pixCfg: Record<string, any> | null = null;
+  try {
+    pixCfg = pixSetting?.value ? JSON.parse(pixSetting.value) : null;
+  } catch {
+    pixCfg = null;
+  }
+  if (pixCfg?.trackPurchase === false) {
+    return null;
+  }
+
+  const eventId = `purchase_${o.reference}`;
+  const addr = (o.shippingAddressJson && typeof o.shippingAddressJson === 'object'
+    ? o.shippingAddressJson
+    : {}) as Record<string, any>;
+  const [gFirst, ...gRest] = String(o.guestName || '').trim().split(/\s+/);
+
+  const res = await sendMetaCapiEvent(pixCfg, {
+    eventName: 'Purchase',
+    eventId,
+    eventSourceUrl: ctx.sourceUrl || undefined,
+    clientIp: ctx.clientIp || undefined,
+    userAgent: ctx.userAgent || undefined,
+    fbp: ctx.fbp || undefined,
+    fbc: ctx.fbc || undefined,
+    externalId: o.customerId || o.guestPhone || o.guestEmail || o.reference,
+    email: o.guestEmail || o.customer?.email || addr.email,
+    phone: o.guestPhone || o.customer?.phone || addr.phone,
+    firstName: o.customer?.firstName || addr.firstName || gFirst,
+    lastName: o.customer?.lastName || addr.lastName || gRest.join(' '),
+    city: addr.city,
+    state: addr.state,
+    zip: addr.postalCode,
+    country: addr.country || 'TN',
+    value: Number(o.totalAmount),
+    currency: 'TND',
+    contentIds: (o.items || []).map((it: any) => it.productId).filter(Boolean),
+    contents: (o.items || [])
+      .filter((it: any) => it.productId)
+      .map((it: any) => ({
+        id: it.productId,
+        quantity: Number(it.quantity || 1),
+        item_price: Number(it.unitPrice || 0),
+      })),
+    orderId: o.reference,
+  });
+
+  if (res.sent) {
+    await prisma.order
+      .update({
+        where: { id: o.id },
+        data: {
+          guestData: {
+            ...gd,
+            metaPurchaseSentAt: new Date().toISOString(),
+            metaPurchaseFbtraceId: res.fbtraceId || null,
+          } as any,
+        },
+      })
+      .catch(() => null);
+
+    // Record real internal PURCHASE telemetry exclusively on confirmed sales
+    await prisma.trafficEvent
+      .create({
+        data: {
+          sessionHash: `ord_${o.reference}`,
+          eventType: 'PURCHASE',
+          pagePath: '/checkout',
+          deviceType: 'DESKTOP',
+          browserFamily: 'Server',
+          metadata: {
+            orderReference: o.reference,
+            value: Number(o.totalAmount),
+            eventId,
+            confirmed: true,
+          },
+        },
+      })
+      .catch(() => null);
+  }
+
+  return res;
 }

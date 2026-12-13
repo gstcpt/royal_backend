@@ -16,7 +16,9 @@ import {
 } from "../../common/utils/security.util";
 import { storeMediaAsset } from "./utils/media-storage.helper";
 import { buildDocumentPdfBuffer } from "./utils/pdf-smtp.helper";
+import { syncOrderErpDocuments } from "../orders/order-erp-cascade.helper";
 import {
+  dispatchConfirmedOrderMetaPurchase,
   isLikelyMetaAccessToken,
   sanitizePublicMarketingPixelsConfig,
   sendMetaCapiEvent,
@@ -1831,7 +1833,7 @@ export class StorefrontCmsService {
   async recordTelemetryEvent(
     dto: TrackTelemetryDto,
     userAgent = "",
-    reqCtx?: { clientIp?: string; refererUrl?: string },
+    reqCtx?: { clientIp?: string; refererUrl?: string; fbp?: string; fbc?: string },
   ) {
     try {
       const cleanSession =
@@ -1887,23 +1889,44 @@ export class StorefrontCmsService {
 
       const capiEventMap: Record<
         string,
-        "ViewContent" | "AddToCart" | "InitiateCheckout" | undefined
+        "PageView" | "ViewContent" | "AddToCart" | "InitiateCheckout" | undefined
       > = {
+        PAGE_VIEW: "PageView",
         PRODUCT_VIEW: "ViewContent",
         ADD_TO_CART: "AddToCart",
         BEGIN_CHECKOUT: "InitiateCheckout",
       };
       const capiEventName = capiEventMap[dto.eventType];
-      if (capiEventName) {
-        const meta = (dto.metadata || {}) as Record<string, any>;
+      const meta = (dto.metadata || {}) as Record<string, any>;
+      const isStorefrontPath =
+        !cleanPath.startsWith("/dashboard") && !cleanPath.startsWith("/account");
+      if (
+        capiEventName &&
+        isStorefrontPath &&
+        !meta.skipCapi &&
+        (capiEventName !== "PageView" || Boolean(meta.eventId))
+      ) {
         void this.getSysConfig("marketingPixels")
-          .then((pixRes) =>
-            sendMetaCapiEvent(pixRes?.value, {
+          .then((pixRes) => {
+            const pixCfg = (pixRes?.value || {}) as Record<string, any>;
+            const canonicalBase = String(
+              pixCfg?.canonicalBaseUrl || "https://royalelectro.tn",
+            )
+              .trim()
+              .replace(/\/+$/, "");
+            const canonicalPageUrl = `${canonicalBase}${cleanPath === "/" ? "/" : cleanPath}`;
+            return sendMetaCapiEvent(pixCfg, {
               eventName: capiEventName,
               eventId: meta.eventId ? String(meta.eventId) : undefined,
-              eventSourceUrl: reqCtx?.refererUrl,
+              eventSourceUrl: canonicalPageUrl,
               clientIp: reqCtx?.clientIp,
               userAgent,
+              fbp: reqCtx?.fbp || (meta.fbp ? String(meta.fbp) : undefined),
+              fbc: reqCtx?.fbc || (meta.fbc ? String(meta.fbc) : undefined),
+              externalId: meta.external_id
+                ? String(meta.external_id)
+                : cleanSession,
+              country: "TN",
               value:
                 meta.value !== undefined ? Number(meta.value) : undefined,
               currency: meta.currency || "TND",
@@ -1912,9 +1935,11 @@ export class StorefrontCmsService {
                 : undefined,
               contentName: meta.content_name
                 ? String(meta.content_name)
-                : undefined,
-            }),
-          )
+                : dto.pageTitle
+                  ? String(dto.pageTitle)
+                  : undefined,
+            });
+          })
           .catch(() => null);
       }
       return { ok: true };
@@ -8822,21 +8847,23 @@ export class StorefrontCmsService {
 
   async testMetaCapi(
     overrideConfig?: Record<string, any>,
-    reqCtx?: { clientIp?: string; userAgent?: string; refererUrl?: string },
+    reqCtx?: { clientIp?: string; userAgent?: string; refererUrl?: string; eventId?: string },
   ) {
     const saved = ((await this.getSysConfig("marketingPixels"))?.value || {}) as Record<string, any>;
     const merged = overrideConfig ? { ...saved, ...overrideConfig } : saved;
     if (merged.metaCapiAccessToken === "********") {
       merged.metaCapiAccessToken = saved.metaCapiAccessToken || "";
     }
+    const baseUrl = String(merged.canonicalBaseUrl || "https://royalelectro.tn").trim().replace(/\/+$/, "");
     return sendMetaCapiEvent(
       { ...merged, metaPixelEnabled: true, metaCapiEnabled: true },
       {
         eventName: "PageView",
-        eventId: `royal_test_${Date.now()}`,
-        eventSourceUrl: merged.canonicalBaseUrl || reqCtx?.refererUrl,
+        eventId: reqCtx?.eventId || `royal_test_${Date.now()}`,
+        eventSourceUrl: `${baseUrl}/test-pixel-event`,
         clientIp: reqCtx?.clientIp,
         userAgent: reqCtx?.userAgent,
+        country: "TN",
         testEventCodeOverride: merged.metaTestEventCode,
       },
     );
@@ -10182,8 +10209,16 @@ export class StorefrontCmsService {
                   `Mise à jour automatique transporteur (${eventPayload.status})`,
               },
             });
+            await syncOrderErpDocuments(tx, order.id, {
+              oldStatus: order.status,
+              newStatus: orderTargetStatus,
+              operatorName: `Webhook ${carrierCfg?.name || code}`,
+            });
           });
           orderUpdated = order.reference;
+          void dispatchConfirmedOrderMetaPurchase(this.prisma, order.id).catch(
+            () => null,
+          );
         }
       }
     }

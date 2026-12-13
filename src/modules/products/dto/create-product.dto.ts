@@ -139,10 +139,11 @@ export class CreateProductDto {
   @IsOptional()
   supplierId?: string;
 
-  @ApiProperty({ example: 120.0, description: 'Prix d’achat ou de base unitaire' })
+  @ApiPropertyOptional({ example: 120.0, description: 'Prix d’achat ou de base unitaire (optionnel)' })
   @IsNumber()
   @Min(0)
-  basePrice: number;
+  @IsOptional()
+  basePrice?: number;
 
   @ApiProperty({ example: 220.0, description: 'Prix de vente public en TND' })
   @IsNumber()
