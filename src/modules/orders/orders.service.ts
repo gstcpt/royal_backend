@@ -115,13 +115,30 @@ export class OrdersService {
         guestCust = await this.prisma.customer.create({
           data: {
             email: guestEmail,
-            firstName: dto.guestInfo.firstName,
-            lastName: dto.guestInfo.lastName,
-            phone: dto.guestInfo.phone,
+            firstName: dto.guestInfo.firstName?.trim() || "Client",
+            lastName: dto.guestInfo.lastName?.trim() || "",
+            phone: dto.guestInfo.phone || null,
           },
         });
       }
       customerId = guestCust.id;
+    }
+
+    // Ensure FK `orders_guestEmail_fkey` is always satisfied even if logged-in user enters a distinct guestEmail
+    const resolvedGuestEmail = dto.guestInfo?.email
+      ? dto.guestInfo.email.trim().toLowerCase()
+      : null;
+    if (resolvedGuestEmail) {
+      await this.prisma.customer.upsert({
+        where: { email: resolvedGuestEmail },
+        update: {},
+        create: {
+          email: resolvedGuestEmail,
+          firstName: dto.guestInfo?.firstName?.trim() || "Client",
+          lastName: dto.guestInfo?.lastName?.trim() || "",
+          phone: dto.guestInfo?.phone || null,
+        },
+      });
     }
 
     // 3. Load variants & snapshot pricing
@@ -456,12 +473,10 @@ export class OrdersService {
         data: {
           reference,
           customerId,
-          guestEmail: dto.guestInfo?.email
-            ? dto.guestInfo.email.trim().toLowerCase()
-            : null,
+          guestEmail: resolvedGuestEmail,
           guestPhone: dto.guestInfo?.phone || null,
           guestName: dto.guestInfo
-            ? `${dto.guestInfo.firstName} ${dto.guestInfo.lastName}`.trim()
+            ? `${dto.guestInfo.firstName || ""} ${dto.guestInfo.lastName || ""}`.trim() || null
             : null,
           guestData: dto.guestInfo?.extraFields || null,
           status: OrderStatus.PENDING,
