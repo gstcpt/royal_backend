@@ -5999,10 +5999,10 @@ export class StorefrontCmsService {
         this.prisma.pointOfSale.count({ where: { isActive: true } }),
         this.prisma.cashRegister.count({ where: { isActive: true } }),
         this.prisma.cashRegisterSession.count({ where: { closedAt: null } }),
-        this.prisma.order.count({ where: { channel: "POS" } }),
+        this.prisma.order.count({ where: { channel: "POS", isDeleted: false } }),
         this.prisma.order.aggregate({
           _sum: { totalAmount: true },
-          where: { channel: "POS", status: { not: "CANCELLED" } },
+          where: { channel: "POS", isDeleted: false, status: { not: "CANCELLED" } },
         }),
         this.prisma.pointOfSale.findMany({
           orderBy: { name: "asc" },
@@ -6013,7 +6013,7 @@ export class StorefrontCmsService {
           },
         }),
         this.prisma.order.findMany({
-          where: { channel: "POS" },
+          where: { channel: "POS", isDeleted: false },
           take: 6,
           orderBy: { createdAt: "desc" },
           select: {
@@ -6027,7 +6027,7 @@ export class StorefrontCmsService {
         }),
         this.prisma.order.groupBy({
           by: ["status"],
-          where: { channel: "POS" },
+          where: { channel: "POS", isDeleted: false },
           _count: true,
         }),
       ]);
@@ -6267,24 +6267,30 @@ export class StorefrontCmsService {
       blSys,
       invSys,
     ] = await Promise.all([
-      this.prisma.order.count(),
-      this.prisma.order.count({ where: { status: "PENDING" } }),
-      this.prisma.order.count({ where: { status: "DELIVERED" } }),
-      this.prisma.order.count({ where: { status: "CANCELLED" } }),
+      this.prisma.order.count({ where: { isDeleted: false } }),
+      this.prisma.order.count({ where: { isDeleted: false, status: "PENDING" } }),
+      this.prisma.order.count({ where: { isDeleted: false, status: "DELIVERED" } }),
+      this.prisma.order.count({ where: { isDeleted: false, status: "CANCELLED" } }),
       this.prisma.coupon.count({ where: { isActive: true } }),
       this.prisma.customer.count(),
       this.prisma.product.count({ where: { isDeleted: false } }),
       this.prisma.order.aggregate({
         _sum: { totalAmount: true },
-        where: { status: { not: "CANCELLED" } },
+        where: { isDeleted: false, status: { not: "CANCELLED" } },
       }),
-      this.prisma.order.groupBy({ by: ["status"], _count: true }),
+      this.prisma.order.groupBy({
+        by: ["status"],
+        where: { isDeleted: false },
+        _count: true,
+      }),
       this.prisma.order.groupBy({
         by: ["channel"],
+        where: { isDeleted: false },
         _count: true,
         _sum: { totalAmount: true },
       }),
       this.prisma.order.findMany({
+        where: { isDeleted: false },
         take: 6,
         orderBy: { createdAt: "desc" },
         select: {
