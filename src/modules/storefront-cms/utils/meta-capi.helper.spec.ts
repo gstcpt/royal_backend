@@ -264,5 +264,77 @@ describe('Meta CAPI Helper (Data Quality, Deduplication, Real Confirmed Sales)',
     expect(mapOrderStatusToMetaStage('DELIVERED')).toBe('DELIVERED');
     expect(mapOrderStatusToMetaStage('CANCELLED')).toBe('CANCELLED');
     expect(mapOrderStatusToMetaStage('REFUNDED')).toBe('CANCELLED');
+
+    // 7. Moving CONFIRMED -> PREPARING -> SHIPPED -> DELIVERED sends Purchase ONCE only on CONFIRMED, never on "en cours" or "livré"
+    const fetchSeqMock = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ events_received: 1, fbtrace_id: 'trace-seq' }),
+    })) as any;
+    global.fetch = fetchSeqMock;
+    let seqOrder: any = {
+      ...orderState,
+      id: 'ord-seq-99',
+      reference: 'CMD-202612-9099',
+      status: 'CONFIRMED',
+      guestData: { metaCtx: { clientIp: '197.1.2.3', userAgent: 'UA' } },
+    };
+    const seqPrisma: any = {
+      ...prismaMock,
+      order: {
+        findUnique: jest.fn(async () => seqOrder),
+        update: jest.fn(async ({ data }: any) => {
+          seqOrder = { ...seqOrder, ...data };
+          return seqOrder;
+        }),
+      },
+      trafficEvent: { create: jest.fn(async () => ({})) },
+    };
+
+    // Concurrent CONFIRMED calls serialize cleanly and send only 1 OrderConfirmed + 1 Purchase
+    await Promise.all([
+      dispatchOrderStageMetaEvent(seqPrisma, seqOrder.id, 'CONFIRMED', { oldStatus: 'PENDING', newStatus: 'CONFIRMED' }),
+      dispatchOrderStageMetaEvent(seqPrisma, seqOrder.id, 'CONFIRMED', { oldStatus: 'PENDING', newStatus: 'CONFIRMED' }),
+    ]);
+    // Transition CONFIRMED -> PREPARING ("en cours") -> SHIPPED -> DELIVERED
+    seqOrder = { ...seqOrder, status: 'PREPARING' };
+    await dispatchOrderStageMetaEvent(seqPrisma, seqOrder.id, 'CONFIRMED', { oldStatus: 'CONFIRMED', newStatus: 'PREPARING' });
+    seqOrder = { ...seqOrder, status: 'SHIPPED' };
+    await dispatchOrderStageMetaEvent(seqPrisma, seqOrder.id, 'CONFIRMED', { oldStatus: 'PREPARING', newStatus: 'SHIPPED' });
+    seqOrder = { ...seqOrder, status: 'DELIVERED' };
+    await dispatchOrderStageMetaEvent(seqPrisma, seqOrder.id, 'DELIVERED', { oldStatus: 'SHIPPED', newStatus: 'DELIVERED' });
+
+    const seqCalls = fetchSeqMock.mock.calls.map((c: any[]) => {
+      const ev = JSON.parse(c[1].body).data[0];
+      return { name: ev.event_name, id: ev.event_id };
+    });
+    expect(seqCalls).toEqual([
+      { name: 'OrderConfirmed', id: 'order_confirmed_CMD-202612-9099' },
+      { name: 'Purchase', id: 'purchase_CMD-202612-9099' },
+      { name: 'OrderDelivered', id: 'order_delivered_CMD-202612-9099' },
+    ]);
+    expect(seqPrisma.trafficEvent.create).toHaveBeenCalledTimes(1);
+
+    // 8. Non-order sendMetaCapiEvent always receives a unique event_id even when omitted
+    const fetchAutoIdMock = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ events_received: 1 }),
+    })) as any;
+    global.fetch = fetchAutoIdMock;
+    const pix = {
+      metaPixelEnabled: true,
+      metaPixelId: '1163262992987178',
+      metaCapiEnabled: true,
+      metaCapiAccessToken: 'EAATOKEN',
+      canonicalBaseUrl: 'https://royalelectro.tn',
+    };
+    await sendMetaCapiEvent(pix, { eventName: 'PageView' });
+    await sendMetaCapiEvent(pix, { eventName: 'PageView' });
+    const id1 = JSON.parse(fetchAutoIdMock.mock.calls[0][1].body).data[0].event_id;
+    const id2 = JSON.parse(fetchAutoIdMock.mock.calls[1][1].body).data[0].event_id;
+    expect(id1).toBeTruthy();
+    expect(id2).toBeTruthy();
+    expect(id1).not.toBe(id2);
   });
 });

@@ -1296,10 +1296,11 @@ export class OrdersService {
 
     const stage = mapOrderStatusToMetaStage(newStatus);
     if (stage) {
-      void dispatchOrderStageMetaEvent(this.prisma, order.id, stage).catch(
-        () => null,
-      );
-    } else {
+      void dispatchOrderStageMetaEvent(this.prisma, order.id, stage, {
+        oldStatus,
+        newStatus,
+      }).catch(() => null);
+    } else if (newStatus === OrderStatus.CONFIRMED) {
       void this.sendMetaPurchaseIfConfirmed(order.id).catch(() => null);
     }
 

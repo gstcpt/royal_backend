@@ -10579,13 +10579,10 @@ export class StorefrontCmsService {
           orderUpdated = order.reference;
           const webhookStage = mapOrderStatusToMetaStage(orderTargetStatus);
           if (webhookStage) {
-            void dispatchOrderStageMetaEvent(this.prisma, order.id, webhookStage).catch(
-              () => null,
-            );
-          } else {
-            void dispatchConfirmedOrderMetaPurchase(this.prisma, order.id).catch(
-              () => null,
-            );
+            void dispatchOrderStageMetaEvent(this.prisma, order.id, webhookStage, {
+              oldStatus: order.status,
+              newStatus: orderTargetStatus,
+            }).catch(() => null);
           }
         }
       }
