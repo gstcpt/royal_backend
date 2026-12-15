@@ -1950,24 +1950,50 @@ export class StorefrontCmsService {
     }
   }
 
-  async getSalesReport() {
-    const orderItems = await this.prisma.orderItem.findMany({
-      where: { order: { isDeleted: false, status: { not: "CANCELLED" } } },
-      include: {
-        order: { select: { createdAt: true, totalAmount: true } },
-        product: {
-          select: {
-            id: true,
-            name: true,
-            basePrice: true,
-            sellingPrice: true,
-            discountPrice: true,
-            taxRate: true,
-            category: { select: { name: true } },
+  async getSalesReport(scope: "confirmed" | "all" = "confirmed") {
+    const CONFIRMED_STATUSES = [
+      "CONFIRMED",
+      "PROCESSING",
+      "PREPARING",
+      "READY_FOR_SHIPMENT",
+      "SHIPPED",
+      "OUT_FOR_DELIVERY",
+      "DELIVERED",
+    ] as const;
+
+    const statusFilter =
+      scope === "all"
+        ? { not: "CANCELLED" as const }
+        : { in: [...CONFIRMED_STATUSES] as any };
+
+    const [orderItems, scopedOrders, pendingOrdersAgg] = await Promise.all([
+      this.prisma.orderItem.findMany({
+        where: { order: { isDeleted: false, status: statusFilter } },
+        include: {
+          order: { select: { id: true, createdAt: true, totalAmount: true, shippingAmount: true } },
+          product: {
+            select: {
+              id: true,
+              name: true,
+              basePrice: true,
+              sellingPrice: true,
+              discountPrice: true,
+              taxRate: true,
+              category: { select: { name: true } },
+            },
           },
         },
-      },
-    });
+      }),
+      this.prisma.order.findMany({
+        where: { isDeleted: false, status: statusFilter },
+        select: { id: true, totalAmount: true, shippingAmount: true, createdAt: true },
+      }),
+      this.prisma.order.aggregate({
+        where: { isDeleted: false, status: "PENDING" },
+        _count: true,
+        _sum: { totalAmount: true },
+      }),
+    ]);
 
     const MONTHS_FR = [
       "Jan",
@@ -1990,7 +2016,7 @@ export class StorefrontCmsService {
         key: string;
         label: string;
         ttcRevenue: number;
-        netRevenue: number;
+        netHtRevenue: number;
         marginAmount: number;
       }
     >();
@@ -2001,7 +2027,7 @@ export class StorefrontCmsService {
         key,
         label: MONTHS_FR[d.getMonth()],
         ttcRevenue: 0,
-        netRevenue: 0,
+        netHtRevenue: 0,
         marginAmount: 0,
       });
     }
@@ -2011,22 +2037,25 @@ export class StorefrontCmsService {
 
     for (const item of orderItems) {
       const pid = item.productId;
-      const qty = item.quantity || 1;
+      const qty = Math.max(1, item.quantity || 1);
       const costUnit = Number(item.product?.basePrice || 0);
-      const grossUnit = Number(
+      const hasCost = costUnit > 0;
+      const catalogGrossUnit = Number(
         item.product?.sellingPrice || item.unitPrice || 0,
       );
-      const netUnit = Number(
-        item.unitPrice || item.product?.discountPrice || grossUnit,
+      const soldUnitTtc = Number(
+        item.unitPrice || item.product?.discountPrice || catalogGrossUnit,
       );
-      const taxRate = Number(item.product?.taxRate ?? 0.19);
-      const ttcTotal = Number(item.totalPrice || netUnit * qty * (1 + taxRate));
+      const taxRate = Math.max(0, Number(item.product?.taxRate ?? 0.19));
+      // Royal Electro selling prices & OrderItem.unitPrice/totalPrice are tax-inclusive (TTC)
+      const ttcTotal = Number(item.totalPrice || soldUnitTtc * qty);
+      const netHtTotal = ttcTotal / (1 + taxRate);
+      const vatTotal = ttcTotal - netHtTotal;
+      const itemCost = hasCost ? costUnit * qty : 0;
+      const itemMargin = hasCost ? ttcTotal - itemCost : 0;
       const catName = item.product?.category?.name || "Catalogue";
-      const itemNet = netUnit * qty;
-      const itemCost = costUnit * qty;
-      const itemMargin = itemNet - itemCost;
 
-      categoryTotals.set(catName, (categoryTotals.get(catName) || 0) + itemNet);
+      categoryTotals.set(catName, (categoryTotals.get(catName) || 0) + ttcTotal);
 
       if (item.order?.createdAt) {
         const dt = new Date(item.order.createdAt);
@@ -2034,7 +2063,7 @@ export class StorefrontCmsService {
         const slot = monthlyMap.get(mKey);
         if (slot) {
           slot.ttcRevenue += ttcTotal;
-          slot.netRevenue += itemNet;
+          slot.netHtRevenue += netHtTotal;
           slot.marginAmount += itemMargin;
         }
       }
@@ -2044,40 +2073,79 @@ export class StorefrontCmsService {
         articleName: item.productName || item.product?.name || "Article Royal",
         categoryName: catName,
         unitsSold: 0,
+        hasCostPrice: hasCost,
         totalCostPrice: 0,
         totalGrossSales: 0,
         totalNetSales: 0,
+        totalVatAmount: 0,
         totalTtcSales: 0,
+        totalMarginAmount: 0,
+        costedTtcSales: 0,
       };
       prev.unitsSold += qty;
+      prev.hasCostPrice = prev.hasCostPrice || hasCost;
       prev.totalCostPrice += itemCost;
-      prev.totalGrossSales += grossUnit * qty;
-      prev.totalNetSales += itemNet;
+      prev.totalGrossSales += catalogGrossUnit * qty;
+      prev.totalNetSales += netHtTotal;
+      prev.totalVatAmount += vatTotal;
       prev.totalTtcSales += ttcTotal;
+      if (hasCost) {
+        prev.totalMarginAmount += itemMargin;
+        prev.costedTtcSales += ttcTotal;
+      }
       grouped.set(pid, prev);
     }
 
-    const items = Array.from(grouped.values()).map((row) => {
-      const marginAmount = row.totalNetSales - row.totalCostPrice;
-      const marginPercentage =
-        row.totalNetSales > 0
-          ? Number(((marginAmount / row.totalNetSales) * 100).toFixed(1))
-          : 0;
-      return {
-        ...row,
-        totalCostPrice: Number(row.totalCostPrice.toFixed(3)),
-        totalGrossSales: Number(row.totalGrossSales.toFixed(3)),
-        totalNetSales: Number(row.totalNetSales.toFixed(3)),
-        totalTtcSales: Number(row.totalTtcSales.toFixed(3)),
-        marginAmount: Number(marginAmount.toFixed(3)),
-        marginPercentage,
-      };
-    });
+    const items = Array.from(grouped.values())
+      .map((row) => {
+        const marginAmount = row.hasCostPrice ? row.totalMarginAmount : 0;
+        const marginPercentage =
+          row.hasCostPrice && row.costedTtcSales > 0
+            ? Number(((marginAmount / row.costedTtcSales) * 100).toFixed(1))
+            : null;
+        return {
+          id: row.id,
+          articleName: row.articleName,
+          categoryName: row.categoryName,
+          unitsSold: row.unitsSold,
+          hasCostPrice: row.hasCostPrice,
+          totalCostPrice: Number(row.totalCostPrice.toFixed(3)),
+          totalGrossSales: Number(row.totalGrossSales.toFixed(3)),
+          totalNetSales: Number(row.totalNetSales.toFixed(3)),
+          totalVatAmount: Number(row.totalVatAmount.toFixed(3)),
+          totalTtcSales: Number(row.totalTtcSales.toFixed(3)),
+          marginAmount: Number(marginAmount.toFixed(3)),
+          marginPercentage: marginPercentage ?? 0,
+          marginKnown: row.hasCostPrice,
+        };
+      })
+      .sort((a, b) => b.totalTtcSales - a.totalTtcSales);
+
+    const shippingTotal = scopedOrders.reduce(
+      (s, o) => s + Number(o.shippingAmount || 0),
+      0,
+    );
+    const grandTotalTtc = scopedOrders.reduce(
+      (s, o) => s + Number(o.totalAmount || 0),
+      0,
+    );
+    const totalHt = items.reduce((s, i) => s + i.totalNetSales, 0);
+    const totalVat = items.reduce((s, i) => s + i.totalVatAmount, 0);
+    const totalArticlesTtc = items.reduce((s, i) => s + i.totalTtcSales, 0);
+    const totalCost = items.reduce((s, i) => s + i.totalCostPrice, 0);
+    const totalMargin = items.reduce((s, i) => s + i.marginAmount, 0);
+    const costedRevenue = items
+      .filter((i) => i.marginKnown)
+      .reduce((s, i) => s + i.totalTtcSales, 0);
+    const weightedMarginPct =
+      costedRevenue > 0
+        ? Number(((totalMargin / costedRevenue) * 100).toFixed(1))
+        : 0;
 
     const monthlyTrend = Array.from(monthlyMap.values()).map((m) => ({
       label: m.label,
-      value: Math.round(m.ttcRevenue),
-      secondaryValue: Math.round(m.marginAmount),
+      value: Number(m.ttcRevenue.toFixed(0)),
+      secondaryValue: Number(m.marginAmount.toFixed(0)),
     }));
 
     const currMonth = monthlyTrend[monthlyTrend.length - 1]?.value || 0;
@@ -2090,13 +2158,36 @@ export class StorefrontCmsService {
           : "0.0";
     const deltaLabel = `${Number(deltaPct) >= 0 ? "+" : ""}${deltaPct}% vs M-1`;
 
-    const categoryBreakdown = Array.from(categoryTotals.entries())
+    const sortedCategories = Array.from(categoryTotals.entries())
       .map(([label, val]) => ({ label, value: Math.round(val) }))
       .filter((c) => c.value > 0)
       .sort((a, b) => b.value - a.value);
+    const topCategories = sortedCategories.slice(0, 6);
+    const otherCatSum = sortedCategories
+      .slice(6)
+      .reduce((s, c) => s + c.value, 0);
+    const categoryBreakdown =
+      otherCatSum > 0
+        ? [...topCategories, { label: "Autres catégories", value: otherCatSum }]
+        : topCategories;
 
     return {
+      scope,
       items,
+      summary: {
+        unitsSold: items.reduce((s, i) => s + i.unitsSold, 0),
+        ordersCount: scopedOrders.length,
+        totalHt: Number(totalHt.toFixed(3)),
+        totalVat: Number(totalVat.toFixed(3)),
+        totalArticlesTtc: Number(totalArticlesTtc.toFixed(3)),
+        shippingTotal: Number(shippingTotal.toFixed(3)),
+        grandTotalTtc: Number(grandTotalTtc.toFixed(3)),
+        totalCost: Number(totalCost.toFixed(3)),
+        totalMargin: Number(totalMargin.toFixed(3)),
+        weightedMarginPct,
+        pendingOrdersCount: Number(pendingOrdersAgg._count || 0),
+        pendingRevenueTtc: Number(pendingOrdersAgg._sum?.totalAmount || 0),
+      },
       monthlyTrend,
       deltaLabel,
       categoryBreakdown,
@@ -2105,7 +2196,8 @@ export class StorefrontCmsService {
 
   async getAnalyticsReport() {
     const since90d = new Date(Date.now() - 90 * 86400_000);
-    const [trafficEvents, activeProducts, cartItemsCount, totalOrders] =
+    const since30d = new Date(Date.now() - 30 * 86400_000);
+    const [trafficEvents, activeProducts, cartItemsCount, confirmedOrdersCount, recentOrderItems] =
       await Promise.all([
         this.prisma.trafficEvent.findMany({
           where: { occurredAt: { gte: since90d } },
@@ -2118,20 +2210,87 @@ export class StorefrontCmsService {
           select: {
             id: true,
             name: true,
+            sku: true,
             slug: true,
             viewCount: true,
+            sellingPrice: true,
             createdAt: true,
+            variants: {
+              select: {
+                stock: { select: { physicalQty: true, reservedQty: true } },
+              },
+            },
           },
         }),
         this.prisma.cartItem.count(),
         this.prisma.order.count({
-          where: { isDeleted: false, status: { not: "CANCELLED" } },
+          where: {
+            isDeleted: false,
+            status: {
+              in: [
+                "CONFIRMED",
+                "PROCESSING",
+                "PREPARING",
+                "READY_FOR_SHIPMENT",
+                "SHIPPED",
+                "OUT_FOR_DELIVERY",
+                "DELIVERED",
+              ],
+            },
+          },
+        }),
+        this.prisma.orderItem.groupBy({
+          by: ["productId"],
+          where: {
+            order: {
+              isDeleted: false,
+              status: { not: "CANCELLED" },
+              createdAt: { gte: since30d },
+            },
+          },
+          _sum: { quantity: true },
         }),
       ]);
 
-    const pageViews = trafficEvents.filter((e) => e.eventType === "PAGE_VIEW");
+    const isPublicStorefrontPath = (p?: string | null) => {
+      const s = String(p || "/").trim() || "/";
+      return (
+        !s.startsWith("/dashboard") &&
+        !s.startsWith("/account") &&
+        !s.startsWith("/api") &&
+        !s.startsWith("/_next")
+      );
+    };
+
+    const resolveFriendlyRouteTitle = (cleanPath: string, rawTitle?: string) => {
+      const staticMap: Record<string, string> = {
+        "/": "Accueil Storefront",
+        "/articles": "Catalogue Articles",
+        "/cart": "Panier Boutique",
+        "/checkout": "Validation Commande",
+        "/track-order": "Suivi Commande",
+        "/stores": "Nos Showrooms",
+        "/contact": "Contact Royal Electro",
+        "/login": "Connexion Client",
+        "/register": "Inscription Client",
+      };
+      if (staticMap[cleanPath]) return staticMap[cleanPath];
+      const cleanedRaw = String(rawTitle || "").trim();
+      if (cleanedRaw && !/^Royal\s*[—-]\s*Electro de Maison/i.test(cleanedRaw)) {
+        return cleanedRaw;
+      }
+      if (cleanPath.startsWith("/articles/")) {
+        const slugPart = decodeURIComponent(cleanPath.slice("/articles/".length)).replace(/-/g, " ");
+        return slugPart.charAt(0).toUpperCase() + slugPart.slice(1);
+      }
+      return cleanedRaw || cleanPath;
+    };
+
+    const pageViews = trafficEvents.filter(
+      (e) => e.eventType === "PAGE_VIEW" && isPublicStorefrontPath(e.pagePath),
+    );
     const pageLeaves = trafficEvents.filter(
-      (e) => e.eventType === "PAGE_LEAVE",
+      (e) => e.eventType === "PAGE_LEAVE" && isPublicStorefrontPath(e.pagePath),
     );
     const productViewEvents = trafficEvents.filter(
       (e) => e.eventType === "PRODUCT_VIEW",
@@ -2146,7 +2305,6 @@ export class StorefrontCmsService {
       (e) => e.eventType === "PURCHASE",
     );
 
-    // Compute per-session page count to detect true 1-page bounces
     const sessionPageCount = new Map<string, number>();
     for (const ev of pageViews) {
       sessionPageCount.set(
@@ -2155,18 +2313,16 @@ export class StorefrontCmsService {
       );
     }
 
-    // Group real duration per path
     const durationByPath = new Map<string, number[]>();
     for (const lv of pageLeaves) {
-      const cleanPath = lv.pagePath || "/";
+      const cleanPath = String(lv.pagePath || "/").split("?")[0] || "/";
       const dur = Number((lv.metadata as any)?.durationSeconds || 0);
-      if (dur > 0) {
+      if (dur > 0 && dur < 3600) {
         if (!durationByPath.has(cleanPath)) durationByPath.set(cleanPath, []);
         durationByPath.get(cleanPath)!.push(dur);
       }
     }
 
-    // Aggregate per pagePath from TrafficEvent
     const pathMap = new Map<
       string,
       {
@@ -2181,12 +2337,14 @@ export class StorefrontCmsService {
     >();
 
     for (const ev of pageViews) {
-      const cleanPath = ev.pagePath || "/";
+      const cleanPath = String(ev.pagePath || "/").split("?")[0] || "/";
       const existing = pathMap.get(cleanPath) || {
         id: `pv-${cleanPath}`,
         pagePath: cleanPath,
-        pageTitle:
-          String((ev.metadata as any)?.pageTitle || "").trim() || cleanPath,
+        pageTitle: resolveFriendlyRouteTitle(
+          cleanPath,
+          (ev.metadata as any)?.pageTitle,
+        ),
         viewsCount: 0,
         sessions: new Set<string>(),
         conversions: 0,
@@ -2194,13 +2352,18 @@ export class StorefrontCmsService {
       };
       existing.viewsCount += 1;
       existing.sessions.add(ev.sessionHash);
-      if (existing.pageTitle === cleanPath && (ev.metadata as any)?.pageTitle) {
-        existing.pageTitle = String((ev.metadata as any).pageTitle);
+      if (
+        (ev.metadata as any)?.pageTitle &&
+        existing.pageTitle === cleanPath
+      ) {
+        existing.pageTitle = resolveFriendlyRouteTitle(
+          cleanPath,
+          (ev.metadata as any).pageTitle,
+        );
       }
       pathMap.set(cleanPath, existing);
     }
 
-    // Attach purchase sessions per path
     const purchaseSessions = new Set(purchaseEvents.map((p) => p.sessionHash));
     for (const entry of pathMap.values()) {
       for (const s of entry.sessions) {
@@ -2208,17 +2371,19 @@ export class StorefrontCmsService {
       }
     }
 
-    // Merge real Product.viewCount from catalog if not already covered by TrafficEvent
     const prodPathLookup = new Map(
-      activeProducts.map((p) => [`/articles/${p.slug}`, p]),
+      activeProducts.map((p) => [`/articles/${String(p.slug).toLowerCase()}`, p]),
     );
+    for (const [cleanPath, existing] of pathMap.entries()) {
+      const prodMatch = prodPathLookup.get(cleanPath.toLowerCase());
+      if (prodMatch) {
+        existing.pageTitle = prodMatch.name;
+        existing.viewsCount = Math.max(existing.viewsCount, prodMatch.viewCount || 0);
+      }
+    }
     for (const p of activeProducts) {
       const slugPath = `/articles/${p.slug}`;
-      const existing = pathMap.get(slugPath);
-      if (existing) {
-        existing.pageTitle = p.name;
-        existing.viewsCount = Math.max(existing.viewsCount, p.viewCount || 0);
-      } else if ((p.viewCount || 0) > 0) {
+      if (!pathMap.has(slugPath) && (p.viewCount || 0) > 0) {
         pathMap.set(slugPath, {
           id: p.id,
           pagePath: slugPath,
@@ -2251,7 +2416,7 @@ export class StorefrontCmsService {
           uniqueVisitors > 0
             ? Number(((row.conversions / uniqueVisitors) * 100).toFixed(1))
             : 0;
-        const prodMatch = prodPathLookup.get(row.pagePath);
+        const prodMatch = prodPathLookup.get(row.pagePath.toLowerCase());
         return {
           id: prodMatch?.id || row.id,
           pagePath: row.pagePath,
@@ -2266,7 +2431,6 @@ export class StorefrontCmsService {
       })
       .sort((a, b) => b.viewsCount - a.viewsCount);
 
-    // 7-day daily momentum
     const WEEKDAYS_FR = ["Dim", "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam"];
     const now = new Date();
     const dailyMomentum: Array<{
@@ -2288,7 +2452,6 @@ export class StorefrontCmsService {
       });
     }
 
-    // Acquisition channels from real UTM / Referrer
     const channelCounts = new Map<string, number>();
     for (const ev of pageViews) {
       const src = (ev.utmSource || "").toLowerCase();
@@ -2302,7 +2465,7 @@ export class StorefrontCmsService {
         /email|newsletter|mail|promo/i.test(src + " " + (ev.utmMedium || ""))
       ) {
         bucket = "Campagnes Email & Promo";
-      } else if (ref) {
+      } else if (ref && !ref.includes("royalelectro.tn")) {
         bucket = "Sites Référents";
       }
       channelCounts.set(bucket, (channelCounts.get(bucket) || 0) + 1);
@@ -2322,7 +2485,6 @@ export class StorefrontCmsService {
       }),
     );
 
-    // 5-month device segments
     const MONTHS_FR = [
       "Jan",
       "Fév",
@@ -2363,55 +2525,50 @@ export class StorefrontCmsService {
     }
     const deviceMonthlySegments = Array.from(deviceMonthlyMap.values());
 
-    const totalProductViewsDb = activeProducts.reduce(
-      (acc, p) => acc + (p.viewCount || 0),
-      0,
+    // Step-based interactive conversion funnel measured cleanly against real sessions & events
+    const totalPageSessions = Math.max(1, new Set(pageViews.map((e) => e.sessionHash)).size);
+    const productViewSessions = new Set(productViewEvents.map((e) => e.sessionHash)).size;
+    const addToCartSessions = Math.max(
+      new Set(addToCartEvents.map((e) => e.sessionHash)).size,
+      addToCartEvents.length > 0 ? 1 : 0,
+      cartItemsCount,
     );
-    const totalPageViewsAll = Math.max(pageViews.length, totalProductViewsDb);
-    const productViewsCount = Math.max(
-      productViewEvents.length,
-      totalProductViewsDb,
+    const checkoutStepsCount = Math.max(checkoutEvents.length, confirmedOrdersCount);
+    const prodFunnelPct = Number(
+      Math.min(100, (Math.max(productViewSessions, productViewEvents.length > 0 ? 1 : 0) / totalPageSessions) * 100).toFixed(1),
     );
-    const addToCartCount = Math.max(addToCartEvents.length, cartItemsCount);
-    const checkoutCount = Math.max(checkoutEvents.length, totalOrders);
-    const ordersValidatedCount = Math.max(purchaseEvents.length, totalOrders);
-    const funnelBase = Math.max(1, totalPageViewsAll);
+    const cartVsProdBase = Math.max(1, productViewEvents.length);
+    const cartFunnelPct = Number(
+      Math.min(100, ((Math.max(addToCartEvents.length, cartItemsCount)) / cartVsProdBase) * 100).toFixed(1),
+    );
+    const checkoutVsCartBase = Math.max(1, addToCartSessions);
+    const checkoutFunnelPct = Number(
+      Math.min(100, (checkoutStepsCount / checkoutVsCartBase) * 100).toFixed(1),
+    );
+    const orderFunnelPct = Number(
+      Math.min(100, (confirmedOrdersCount / totalPageSessions) * 100).toFixed(1),
+    );
 
     const conversionFunnel = [
       {
-        label: "Consultation Fiche Produit",
-        value:
-          totalPageViewsAll > 0
-            ? Math.min(100, Math.round((productViewsCount / funnelBase) * 100))
-            : 0,
-        unit: "%",
+        label: `Consultation Fiche Produit (${productViewEvents.length.toLocaleString("fr-FR")} vues)`,
+        value: prodFunnelPct,
+        unit: "% des visites",
       },
       {
-        label: "Ajout au Panier",
-        value:
-          totalPageViewsAll > 0
-            ? Math.min(100, Math.round((addToCartCount / funnelBase) * 100))
-            : 0,
-        unit: "%",
+        label: `Ajout au Panier (${Math.max(addToCartEvents.length, cartItemsCount)} ajouts)`,
+        value: cartFunnelPct,
+        unit: "% / vues article",
       },
       {
-        label: "Ouverture Checkout",
-        value:
-          totalPageViewsAll > 0
-            ? Math.min(100, Math.round((checkoutCount / funnelBase) * 100))
-            : 0,
-        unit: "%",
+        label: `Ouverture Checkout (${checkoutStepsCount} intentions)`,
+        value: checkoutFunnelPct,
+        unit: "% / paniers",
       },
       {
-        label: "Commande Validée",
-        value:
-          totalPageViewsAll > 0
-            ? Math.min(
-                100,
-                Math.round((ordersValidatedCount / funnelBase) * 100),
-              )
-            : 0,
-        unit: "%",
+        label: `Commandes Confirmées (${confirmedOrdersCount})`,
+        value: orderFunnelPct,
+        unit: "% / visiteurs",
       },
     ];
 
@@ -2426,34 +2583,66 @@ export class StorefrontCmsService {
         ? Number(((totalSingleSession / totalUniqueVisitors) * 100).toFixed(1))
         : 0;
     const avgConversion =
-      purchaseEvents.length > 0 && totalUniqueVisitors > 0
+      totalUniqueVisitors > 0 && confirmedOrdersCount > 0
         ? Math.min(
             100,
-            Number(
-              ((purchaseEvents.length / totalUniqueVisitors) * 100).toFixed(1),
-            ),
+            Number(((confirmedOrdersCount / totalUniqueVisitors) * 100).toFixed(2)),
           )
-        : Math.max(totalUniqueVisitors, totalPageViewsAll) > 0 &&
-            ordersValidatedCount > 0
-          ? Math.min(
-              100,
-              Number(
-                (
-                  (ordersValidatedCount /
-                    Math.max(totalUniqueVisitors, totalPageViewsAll)) *
-                  100
-                ).toFixed(1),
-              ),
-            )
-          : 0;
+        : 0;
+
+    // Restock & buying intelligence ("Conseils d'achat") from live stock vs 30d demand/views
+    const salesQtyMap = new Map(
+      recentOrderItems.map((r) => [r.productId, Number(r._sum?.quantity || 0)]),
+    );
+    const restockRecommendations = activeProducts
+      .map((p) => {
+        const availableStock = (p.variants || []).reduce(
+          (sum, v) =>
+            sum +
+            (v.stock || []).reduce(
+              (vs, st) => vs + Math.max(0, Number(st.physicalQty || 0) - Number(st.reservedQty || 0)),
+              0,
+            ),
+          0,
+        );
+        const sold30d = salesQtyMap.get(p.id) || 0;
+        const views = p.viewCount || 0;
+        const priorityScore = sold30d * 50 + views * 0.5 + (availableStock === 0 ? 120 : availableStock <= 5 ? 60 : 0);
+        const advice =
+          availableStock === 0 && (sold30d > 0 || views >= 50)
+            ? "Rupture urgente — réassort recommandé"
+            : availableStock <= 5 && (sold30d > 0 || views >= 30)
+              ? "Stock critique — anticiper réapprovisionnement"
+              : sold30d >= 2
+                ? "Forte rotation — maintenir stock tampon"
+                : "Demande modérée";
+        return {
+          id: p.id,
+          sku: p.sku,
+          name: p.name,
+          slug: p.slug,
+          availableStock,
+          sold30d,
+          views,
+          sellingPrice: Number(p.sellingPrice || 0),
+          priorityScore,
+          urgency: availableStock === 0 ? "CRITICAL" : availableStock <= 5 ? "WARNING" : "OK",
+          advice,
+        };
+      })
+      .filter((r) => r.urgency !== "OK" || r.sold30d > 0)
+      .sort((a, b) => b.priorityScore - a.priorityScore)
+      .slice(0, 8);
 
     return {
       items,
+      restockRecommendations,
       summary: {
         totalViews: items.reduce((a, i) => a + i.viewsCount, 0),
         totalVisitors: totalUniqueVisitors,
         avgBounce,
         avgConversion,
+        confirmedOrdersCount,
       },
       charts: {
         dailyMomentum,
@@ -2465,31 +2654,75 @@ export class StorefrontCmsService {
   }
 
   async getTreasuryReport() {
-    const [salesAgg, cashRegisters, payments, txRow, accRow] =
-      await Promise.all([
-        this.prisma.order.aggregate({
-          where: { isDeleted: false, status: { not: "CANCELLED" } },
-          _sum: { totalAmount: true },
-        }),
-        this.prisma.cashRegister.findMany({
-          where: { isActive: true },
-          include: {
-            pos: { select: { name: true } },
-            sessions: {
-              include: { movements: true },
-            },
+    const CONFIRMED_STATUSES = [
+      "CONFIRMED",
+      "PROCESSING",
+      "PREPARING",
+      "READY_FOR_SHIPMENT",
+      "SHIPPED",
+      "OUT_FOR_DELIVERY",
+      "DELIVERED",
+    ] as const;
+
+    const [
+      confirmedSalesAgg,
+      pendingSalesAgg,
+      cashRegisters,
+      deletedOrders,
+      activePayments,
+      txRow,
+      accRow,
+    ] = await Promise.all([
+      this.prisma.order.aggregate({
+        where: { isDeleted: false, status: { in: [...CONFIRMED_STATUSES] as any } },
+        _sum: { totalAmount: true },
+        _count: true,
+      }),
+      this.prisma.order.aggregate({
+        where: { isDeleted: false, status: "PENDING" },
+        _sum: { totalAmount: true },
+        _count: true,
+      }),
+      this.prisma.cashRegister.findMany({
+        where: { isActive: true },
+        include: {
+          pos: { select: { name: true } },
+          sessions: {
+            include: { movements: true },
           },
-        }),
-        this.prisma.payment.findMany({
-          select: { id: true, method: true, status: true, amount: true },
-        }),
-        this.prisma.settings.findUnique({
-          where: { key: "sys.treasuryTransactions" },
-        }),
-        this.prisma.settings.findUnique({
-          where: { key: "sys.treasuryAccounts" },
-        }),
-      ]);
+        },
+      }),
+      this.prisma.order.findMany({
+        where: { isDeleted: true },
+        select: { id: true, reference: true },
+      }),
+      this.prisma.payment.findMany({
+        where: {
+          order: { isDeleted: false, status: { not: "CANCELLED" } },
+        },
+        select: {
+          id: true,
+          method: true,
+          status: true,
+          amount: true,
+          paidAt: true,
+          createdAt: true,
+          order: { select: { status: true, createdAt: true } },
+        },
+      }),
+      this.prisma.settings.findUnique({
+        where: { key: "sys.treasuryTransactions" },
+      }),
+      this.prisma.settings.findUnique({
+        where: { key: "sys.treasuryAccounts" },
+      }),
+    ]);
+
+    const deletedRefs = new Set<string>();
+    for (const o of deletedOrders) {
+      if (o.id) deletedRefs.add(String(o.id));
+      if (o.reference) deletedRefs.add(String(o.reference));
+    }
 
     const txs = this.parseJsonSetting<any[]>(txRow?.value, []);
     const manualAccounts = this.parseJsonSetting<any[]>(accRow?.value, []);
@@ -2499,45 +2732,83 @@ export class StorefrontCmsService {
       {
         name: string;
         encaissements: number;
+        aEncaisserCod: number;
         decaissements: number;
         transferts: number;
+        fondsOuverture: number;
       }
     >();
+
+    const flowEvents: Array<{ date: Date; inflow: number; outflow: number }> = [];
 
     for (const reg of cashRegisters) {
       const label = reg.pos?.name ? `${reg.name} (${reg.pos.name})` : reg.name;
       let enc = 0;
       let dec = 0;
+      let openingFloat = 0;
       for (const s of reg.sessions || []) {
+        const isOpenSession = !s.closedAt;
+        if (isOpenSession) {
+          openingFloat += Number(s.openingBalance || 0);
+        }
         for (const m of s.movements || []) {
+          const refKey = m.referenceId ? String(m.referenceId) : "";
+          // Exclude movements linked to soft-deleted POS orders
+          if (refKey && deletedRefs.has(refKey)) {
+            continue;
+          }
           const amt = Number(m.amount || 0);
-          if (["OPENING", "SALE", "DEPOSIT"].includes(m.type)) enc += amt;
-          else if (["REFUND", "EXPENSE", "WITHDRAWAL"].includes(m.type))
+          if (m.type === "OPENING") {
+            continue;
+          }
+          if (["SALE", "DEPOSIT"].includes(m.type)) {
+            enc += amt;
+            if (m.createdAt) flowEvents.push({ date: new Date(m.createdAt), inflow: amt, outflow: 0 });
+          } else if (["REFUND", "EXPENSE", "WITHDRAWAL"].includes(m.type)) {
             dec += amt;
+            if (m.createdAt) flowEvents.push({ date: new Date(m.createdAt), inflow: 0, outflow: amt });
+          }
         }
       }
       caissesMap.set(label, {
         name: label,
-        encaissements: enc,
-        decaissements: dec,
+        encaissements: Number(enc.toFixed(3)),
+        aEncaisserCod: 0,
+        decaissements: Number(dec.toFixed(3)),
         transferts: 0,
+        fondsOuverture: Number(openingFloat.toFixed(3)),
       });
     }
 
-    // Add real online/COD payments recorded in Payment table when completed
-    const completedOnlinePayments = payments
-      .filter((p) => p.status === "COMPLETED")
-      .reduce((s, p) => s + Number(p.amount || 0), 0);
-    if (completedOnlinePayments > 0) {
+    const confirmedSet = new Set<string>(CONFIRMED_STATUSES);
+    let completedOnlinePayments = 0;
+    let pendingConfirmedCod = 0;
+    for (const p of activePayments) {
+      const amt = Number(p.amount || 0);
+      if (p.status === "COMPLETED") {
+        completedOnlinePayments += amt;
+        const dt = p.paidAt || p.createdAt;
+        if (dt) flowEvents.push({ date: new Date(dt), inflow: amt, outflow: 0 });
+      } else if (
+        p.status === "PENDING" &&
+        p.order?.status &&
+        confirmedSet.has(String(p.order.status))
+      ) {
+        pendingConfirmedCod += amt;
+      }
+    }
+
+    if (completedOnlinePayments > 0 || pendingConfirmedCod > 0) {
       caissesMap.set("Encaissements Commandes Web", {
         name: "Encaissements Commandes Web",
-        encaissements: completedOnlinePayments,
+        encaissements: Number(completedOnlinePayments.toFixed(3)),
+        aEncaisserCod: Number(pendingConfirmedCod.toFixed(3)),
         decaissements: 0,
         transferts: 0,
+        fondsOuverture: 0,
       });
     }
 
-    // Incorporate user-created manual treasury accounts & transactions
     for (const acc of Array.isArray(manualAccounts) ? manualAccounts : []) {
       const accName = acc?.name || acc?.code || "Compte Trésorerie";
       const matchingTxs = (Array.isArray(txs) ? txs : []).filter(
@@ -2567,11 +2838,25 @@ export class StorefrontCmsService {
           0,
         );
 
+      for (const t of matchingTxs) {
+        const dt = t.date || t.createdAt;
+        const amt = Number(t.amount ?? t.amountTnd ?? 0);
+        if (dt && amt > 0) {
+          flowEvents.push({
+            date: new Date(dt),
+            inflow: t.type === "INFLOW" ? amt : 0,
+            outflow: t.type === "OUTFLOW" ? amt : 0,
+          });
+        }
+      }
+
       const prev = caissesMap.get(accName) || {
         name: accName,
         encaissements: 0,
+        aEncaisserCod: 0,
         decaissements: 0,
         transferts: 0,
+        fondsOuverture: 0,
       };
       prev.encaissements += enc > 0 ? enc : Number(acc.currentBalanceTnd || 0);
       prev.decaissements += dec;
@@ -2579,9 +2864,39 @@ export class StorefrontCmsService {
       caissesMap.set(accName, prev);
     }
 
+    // Build chronological 7-day cashflow series for Dynamique Trésorerie Nette
+    const now = new Date();
+    const cashflowTrend: Array<{
+      label: string;
+      value: number;
+      secondaryValue: number;
+    }> = [];
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+      const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      const label = d.toLocaleDateString("fr-FR", { day: "2-digit", month: "short" });
+      let dayIn = 0;
+      let dayOut = 0;
+      for (const f of flowEvents) {
+        if (!Number.isNaN(f.date.getTime()) && f.date.toISOString().slice(0, 10) === iso) {
+          dayIn += f.inflow;
+          dayOut += f.outflow;
+        }
+      }
+      cashflowTrend.push({
+        label,
+        value: Number(dayIn.toFixed(3)),
+        secondaryValue: Number(dayOut.toFixed(3)),
+      });
+    }
+
     const caissesStats = Array.from(caissesMap.values());
     const totalEncaissements = caissesStats.reduce(
       (s, c) => s + c.encaissements,
+      0,
+    );
+    const totalAEncaisserCod = caissesStats.reduce(
+      (s, c) => s + c.aEncaisserCod,
       0,
     );
     const totalDecaissements = caissesStats.reduce(
@@ -2589,6 +2904,10 @@ export class StorefrontCmsService {
       0,
     );
     const totalTransferts = caissesStats.reduce((s, c) => s + c.transferts, 0);
+    const totalFondsOuverture = caissesStats.reduce(
+      (s, c) => s + c.fondsOuverture,
+      0,
+    );
     const coverageScore =
       totalEncaissements + totalDecaissements > 0
         ? Math.round(
@@ -2598,11 +2917,17 @@ export class StorefrontCmsService {
         : 0;
 
     return {
-      salesTotal: Number(salesAgg._sum.totalAmount || 0),
+      salesTotal: Number(confirmedSalesAgg._sum?.totalAmount || 0),
+      confirmedOrdersCount: Number(confirmedSalesAgg._count || 0),
+      pendingOrdersTotal: Number(pendingSalesAgg._sum?.totalAmount || 0),
+      pendingOrdersCount: Number(pendingSalesAgg._count || 0),
       caissesStats,
-      totalEncaissements,
-      totalDecaissements,
-      totalTransferts,
+      cashflowTrend,
+      totalEncaissements: Number(totalEncaissements.toFixed(3)),
+      totalAEncaisserCod: Number(totalAEncaisserCod.toFixed(3)),
+      totalDecaissements: Number(totalDecaissements.toFixed(3)),
+      totalTransferts: Number(totalTransferts.toFixed(3)),
+      totalFondsOuverture: Number(totalFondsOuverture.toFixed(3)),
       coverageScore,
     };
   }
@@ -6252,15 +6577,27 @@ export class StorefrontCmsService {
     }
 
     // Sales, Reports, Client
+    const CONFIRMED_STATUSES = [
+      "CONFIRMED",
+      "PROCESSING",
+      "PREPARING",
+      "READY_FOR_SHIPMENT",
+      "SHIPPED",
+      "OUT_FOR_DELIVERY",
+      "DELIVERED",
+    ] as const;
+
     const [
       ordersCount,
       pendingOrders,
+      confirmedOrders,
       deliveredOrders,
       cancelledOrders,
       couponsCount,
       customersCount,
       productsCount,
-      ordersAgg,
+      confirmedAgg,
+      pipelineAgg,
       ordersByStatus,
       ordersByChannel,
       recentOrders,
@@ -6269,11 +6606,18 @@ export class StorefrontCmsService {
     ] = await Promise.all([
       this.prisma.order.count({ where: { isDeleted: false } }),
       this.prisma.order.count({ where: { isDeleted: false, status: "PENDING" } }),
+      this.prisma.order.count({
+        where: { isDeleted: false, status: { in: [...CONFIRMED_STATUSES] as any } },
+      }),
       this.prisma.order.count({ where: { isDeleted: false, status: "DELIVERED" } }),
       this.prisma.order.count({ where: { isDeleted: false, status: "CANCELLED" } }),
       this.prisma.coupon.count({ where: { isActive: true } }),
       this.prisma.customer.count(),
       this.prisma.product.count({ where: { isDeleted: false } }),
+      this.prisma.order.aggregate({
+        _sum: { totalAmount: true },
+        where: { isDeleted: false, status: { in: [...CONFIRMED_STATUSES] as any } },
+      }),
       this.prisma.order.aggregate({
         _sum: { totalAmount: true },
         where: { isDeleted: false, status: { not: "CANCELLED" } },
@@ -6285,7 +6629,7 @@ export class StorefrontCmsService {
       }),
       this.prisma.order.groupBy({
         by: ["channel"],
-        where: { isDeleted: false },
+        where: { isDeleted: false, status: { in: [...CONFIRMED_STATUSES] as any } },
         _count: true,
         _sum: { totalAmount: true },
       }),
@@ -6310,11 +6654,15 @@ export class StorefrontCmsService {
         .catch(() => []),
     ]);
 
+    const confirmedTotalTnd = Number(confirmedAgg._sum.totalAmount || 0);
+    const pipelineTotalTnd = Number(pipelineAgg._sum.totalAmount || 0);
+
     return {
       section: key,
       kpis: {
         ordersCount,
         pendingOrders,
+        confirmedOrders,
         deliveredOrders,
         cancelledOrders,
         couponsCount,
@@ -6322,7 +6670,8 @@ export class StorefrontCmsService {
         productsCount,
         deliveriesCount: blSys.length,
         invoicesCount: invSys.length,
-        revenueTotal: Number(ordersAgg._sum.totalAmount || 0),
+        revenueTotal: confirmedTotalTnd,
+        pipelineTotal: pipelineTotalTnd,
       },
       charts: {
         statusSlices: ordersByStatus.map((s) => ({
@@ -6330,7 +6679,7 @@ export class StorefrontCmsService {
           value: s._count,
         })),
         channelBars: ordersByChannel.map((c) => ({
-          label: c.channel === "POS" ? "Terminal POS" : "Boutique En Ligne",
+          label: c.channel === "POS" ? "Terminal POS" : "Boutique En Ligne (Confirmé)",
           value: Math.round(Number(c._sum.totalAmount || 0)),
           unit: "TND",
         })),
@@ -6343,7 +6692,11 @@ export class StorefrontCmsService {
           })),
         fulfillmentRate:
           ordersCount > 0
-            ? Math.round(((ordersCount - cancelledOrders) / ordersCount) * 100)
+            ? Math.round((deliveredOrders / ordersCount) * 100)
+            : 0,
+        confirmedRate:
+          ordersCount > 0
+            ? Math.round((confirmedOrders / ordersCount) * 100)
             : 0,
       },
       recentOrders: recentOrders.map((o) => ({

@@ -324,8 +324,8 @@ export class StorefrontCmsController {
   @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
   @Permissions('reports_sales:read')
   @ApiOperation({ summary: 'Rapport financier des ventes et marges depuis PostgreSQL' })
-  getSalesReport() {
-    return this.service.getSalesReport();
+  getSalesReport(@Query('scope') scope?: string) {
+    return this.service.getSalesReport(scope === 'all' ? 'all' : 'confirmed');
   }
 
   @Get('analytics-report')
