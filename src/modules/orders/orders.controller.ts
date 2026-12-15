@@ -20,6 +20,7 @@ import { Permissions } from '../../common/decorators/permissions.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
+import { extractMetaRequestContext } from '../storefront-cms/utils/meta-capi.helper';
 
 @ApiTags('Commandes (Orders)')
 @Controller('orders')
@@ -33,19 +34,7 @@ export class OrdersController {
   @ApiResponse({ status: 201, description: 'Commande validée avec snapshot immuable et référence' })
   createOrder(@Body() dto: CreateOrderDto, @Req() req: any) {
     const userId = req.user?.id;
-    const cookieHeader = String(req?.headers?.cookie || '');
-    const readCookie = (name: string) => {
-      const m = cookieHeader.match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
-      return m ? decodeURIComponent(m[1]) : undefined;
-    };
-    const forwarded = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
-    return this.ordersService.create(dto, userId, {
-      clientIp: String(req?.headers?.['cf-connecting-ip'] || forwarded || req?.headers?.['x-real-ip'] || req?.ip || ''),
-      userAgent: String(req?.headers?.['user-agent'] || ''),
-      refererUrl: String(req?.headers?.referer || req?.headers?.origin || ''),
-      fbp: readCookie('_fbp'),
-      fbc: readCookie('_fbc'),
-    });
+    return this.ordersService.create(dto, userId, extractMetaRequestContext(req));
   }
 
   @Public()

@@ -19,6 +19,8 @@ import {
   dispatchConfirmedOrderMetaPurchase,
   dispatchOrderStageMetaEvent,
   mapOrderStatusToMetaStage,
+  sanitizeValidMetaFbc,
+  sanitizeValidMetaFbp,
 } from "../storefront-cms/utils/meta-capi.helper";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import { QueryOrdersDto } from "./dto/query-orders.dto";
@@ -697,8 +699,8 @@ export class OrdersService {
               clientIp: reqCtx?.clientIp || null,
               userAgent: reqCtx?.userAgent || null,
               sourceUrl: reqCtx?.refererUrl || null,
-              fbp: reqCtx?.fbp || null,
-              fbc: reqCtx?.fbc || null,
+              fbp: sanitizeValidMetaFbp(reqCtx?.fbp) || null,
+              fbc: sanitizeValidMetaFbc(reqCtx?.fbc) || null,
               marketingConsent: dto.marketingConsent === true,
               capturedAt: new Date().toISOString(),
             },

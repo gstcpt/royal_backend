@@ -2,7 +2,10 @@ import * as crypto from 'node:crypto';
 import {
   dispatchConfirmedOrderMetaPurchase,
   dispatchOrderStageMetaEvent,
+  extractMetaRequestContext,
   mapOrderStatusToMetaStage,
+  sanitizeValidMetaFbc,
+  sanitizeValidMetaFbp,
   sendMetaCapiEvent,
 } from './meta-capi.helper';
 
@@ -337,7 +340,7 @@ describe('Meta CAPI Helper (Data Quality, Deduplication, Real Confirmed Sales)',
     expect(id2).toBeTruthy();
     expect(id1).not.toBe(id2);
 
-    // 9. Reject placeholder/lowercased/truncated fbc values ("fbclid", all-lowercase, < 24 chars)
+    // 9. Reject placeholder/lowercased/non-mixed fbc values ("fbclid", all-lowercase)
     const fetchFbcMock = jest.fn(async () => ({
       ok: true,
       status: 200,
@@ -346,10 +349,38 @@ describe('Meta CAPI Helper (Data Quality, Deduplication, Real Confirmed Sales)',
     global.fetch = fetchFbcMock;
     await sendMetaCapiEvent(pix, { eventName: 'PageView', fbc: 'fb.1.1797314061145.fbclid' });
     await sendMetaCapiEvent(pix, { eventName: 'PageView', fbc: 'fb.1.1797314061145.iwzxhtbga2fhbqewa2fkaqr7' });
-    await sendMetaCapiEvent(pix, { eventName: 'PageView', fbc: 'fb.1.1797314061145.IwARshort' });
     for (const call of fetchFbcMock.mock.calls) {
       const sentUserData = JSON.parse(call[1].body).data[0].user_data;
       expect(sentUserData.fbc).toBeUndefined();
     }
+
+    // 10. Preserve 4-segment and 5-segment Parameter Builder fbc/fbp and extract fbclid verbatim via ParamBuilder
+    expect(sanitizeValidMetaFbc('fb.1.1797375680767.thisIsATest123.AQ')).toBe(
+      'fb.1.1797375680767.thisIsATest123.AQ',
+    );
+    expect(sanitizeValidMetaFbp('fb.1.1797375680767.123456789.BA')).toBe(
+      'fb.1.1797375680767.123456789.BA',
+    );
+    const extractedFromUrl = extractMetaRequestContext({
+      headers: {
+        host: 'royalelectro.tn',
+        referer: 'https://royalelectro.tn/?fbclid=IwY2xTestCaseSensitive123456',
+        'x-forwarded-for': '197.20.10.5',
+        'user-agent': 'Mozilla/5.0',
+      },
+      query: {},
+    });
+    expect(extractedFromUrl.fbc).toMatch(/^fb\.1\.\d+\.IwY2xTestCaseSensitive123456(?:\.[A-Za-z0-9_-]{2,16})?$/);
+
+    const extractedPoisoned = extractMetaRequestContext({
+      headers: {
+        host: 'royalelectro.tn',
+        cookie: '_fbc=fb.1.1797314061145.fbclid; _fbp=fb.1.1797314061145.987654321',
+        referer: 'https://royalelectro.tn/?fbclid=fbclid',
+      },
+      query: { fbclid: 'fbclid' },
+    });
+    expect(extractedPoisoned.fbc).toBeUndefined();
+    expect(extractedPoisoned.fbp).toBeTruthy();
   });
 });

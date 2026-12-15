@@ -23,6 +23,8 @@ import {
   isLikelyMetaAccessToken,
   mapOrderStatusToMetaStage,
   sanitizePublicMarketingPixelsConfig,
+  sanitizeValidMetaFbc,
+  sanitizeValidMetaFbp,
   sendMetaCapiEvent,
 } from "./utils/meta-capi.helper";
 import {
@@ -1923,8 +1925,8 @@ export class StorefrontCmsService {
               eventSourceUrl: canonicalPageUrl,
               clientIp: reqCtx?.clientIp,
               userAgent,
-              fbp: reqCtx?.fbp || (meta.fbp ? String(meta.fbp) : undefined),
-              fbc: reqCtx?.fbc || (meta.fbc ? String(meta.fbc) : undefined),
+              fbp: sanitizeValidMetaFbp(reqCtx?.fbp) || sanitizeValidMetaFbp(meta.fbp),
+              fbc: sanitizeValidMetaFbc(reqCtx?.fbc) || sanitizeValidMetaFbc(meta.fbc),
               externalId: meta.external_id
                 ? String(meta.external_id)
                 : cleanSession,
@@ -9208,7 +9210,7 @@ export class StorefrontCmsService {
 
   async testMetaCapi(
     overrideConfig?: Record<string, any>,
-    reqCtx?: { clientIp?: string; userAgent?: string; refererUrl?: string; eventId?: string },
+    reqCtx?: { clientIp?: string; userAgent?: string; refererUrl?: string; fbp?: string; fbc?: string; eventId?: string },
   ) {
     const saved = ((await this.getSysConfig("marketingPixels"))?.value || {}) as Record<string, any>;
     const merged = overrideConfig ? { ...saved, ...overrideConfig } : saved;
@@ -9224,6 +9226,8 @@ export class StorefrontCmsService {
         eventSourceUrl: `${baseUrl}/test-pixel-event`,
         clientIp: reqCtx?.clientIp,
         userAgent: reqCtx?.userAgent,
+        fbp: reqCtx?.fbp,
+        fbc: reqCtx?.fbc,
         country: "TN",
         testEventCodeOverride: merged.metaTestEventCode,
       },

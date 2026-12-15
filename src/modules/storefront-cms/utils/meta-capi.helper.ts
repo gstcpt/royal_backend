@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto';
+import { ParamBuilder } from 'capi-param-builder-nodejs';
 
 export type MetaOrderStage = 'PENDING' | 'CONFIRMED' | 'DELIVERED' | 'CANCELLED';
 
@@ -82,23 +83,152 @@ export function sanitizePublicMarketingPixelsConfig(raw: Record<string, any> | n
 
 /**
  * Validates and preserves only authentic, unmodified Meta `_fbc` click cookies
- * (`fb.<version>.<creation_time_ms>.<mixed_case_fbclid>`). Rejects placeholder strings
- * (`fbclid`), truncated values (< 24 chars), or lowercased tokens so Meta CAPI never
- * logs "Server sending modified fbclid value in fbc parameter".
+ * (`fb.<version>.<creation_time_ms>.<mixed_case_fbclid>[.<param_builder_appendix>]`).
+ * Rejects placeholder strings (`fbclid`), malformed tokens, or lowercased corruptions
+ * so Meta CAPI never logs "Server sending modified fbclid value in fbc parameter".
  */
 export function sanitizeValidMetaFbc(raw?: string | null): string | undefined {
   const val = String(raw || '').trim();
   if (!val) return undefined;
-  const match = val.match(/^fb\.(\d+)\.(\d{10,16})\.([A-Za-z0-9_-]{24,512})$/);
+  const match = val.match(
+    /^fb\.(\d+)\.(\d{10,16})\.([A-Za-z0-9_-]{8,512})(?:\.([A-Za-z0-9_-]{2,16}))?$/,
+  );
   if (!match) return undefined;
   const clickId = match[3];
-  if (/^(fbclid|null|undefined|test|true|false)$/i.test(clickId)) {
+  if (/^(fbclid|clickid|null|undefined|test|testing|true|false)$/i.test(clickId)) {
     return undefined;
   }
   if (!/[A-Z]/.test(clickId) || !/[a-z]/.test(clickId)) {
     return undefined;
   }
   return val;
+}
+
+/**
+ * Validates authentic Meta `_fbp` browser cookies (4-segment standard or 5-segment Parameter Builder).
+ */
+export function sanitizeValidMetaFbp(raw?: string | null): string | undefined {
+  const val = String(raw || '').trim();
+  if (!val) return undefined;
+  return /^fb\.\d+\.\d{10,16}\.\d{5,}(?:\.[A-Za-z0-9_-]{2,16})?$/.test(val)
+    ? val
+    : undefined;
+}
+
+function isPlaceholderClickId(raw?: string | null): boolean {
+  const s = String(raw || '').trim();
+  return !s || /^(fbclid|clickid|null|undefined|test|testing|true|false)$/i.test(s);
+}
+
+export function parseCookieHeader(cookieHeader?: string | null): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  for (const part of String(cookieHeader || '').split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    if (!key || !rawVal) continue;
+    try {
+      cookies[key] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[key] = rawVal;
+    }
+  }
+  return cookies;
+}
+
+/**
+ * Extracts validated `fbc`, `fbp`, IP, UA, and referer using Meta's official
+ * `capi-param-builder-nodejs` SDK without altering case or truncating `fbclid`.
+ */
+export function extractMetaRequestContext(
+  req: any,
+  canonicalOrigin = 'https://royalelectro.tn',
+): {
+  clientIp: string;
+  userAgent: string;
+  refererUrl: string;
+  fbp?: string;
+  fbc?: string;
+} {
+  const forwarded = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+  const clientIp = String(
+    req?.headers?.['cf-connecting-ip'] ||
+      forwarded ||
+      req?.headers?.['x-real-ip'] ||
+      req?.ip ||
+      '',
+  ).trim();
+  const userAgent = String(req?.headers?.['user-agent'] || '');
+  const refererUrl = String(req?.headers?.referer || req?.headers?.origin || '');
+  const cookies = parseCookieHeader(req?.headers?.cookie);
+
+  if (cookies._fbc && !sanitizeValidMetaFbc(cookies._fbc)) {
+    delete cookies._fbc;
+  }
+
+  const queryObj: Record<string, string> = {};
+  if (req?.query && typeof req.query === 'object') {
+    for (const [k, v] of Object.entries(req.query)) {
+      if (typeof v === 'string' && v.trim()) {
+        queryObj[k] = v;
+      }
+    }
+  }
+  if (queryObj.fbclid && isPlaceholderClickId(queryObj.fbclid)) {
+    delete queryObj.fbclid;
+  }
+
+  let domain = 'royalelectro.tn';
+  try {
+    domain = new URL(canonicalOrigin).hostname.replace(/^www\./, '') || domain;
+  } catch {
+    // Keep default domain
+  }
+  let host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').trim();
+  if (!host || /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host)) {
+    host = domain;
+  }
+
+  let safeReferer: string | null = refererUrl || null;
+  if (safeReferer) {
+    try {
+      const refUrl = new URL(safeReferer);
+      const refFbclid = refUrl.searchParams.get('fbclid');
+      if (refFbclid && isPlaceholderClickId(refFbclid)) {
+        refUrl.searchParams.delete('fbclid');
+        safeReferer = refUrl.toString();
+      }
+    } catch {
+      // Keep original referer string
+    }
+  }
+
+  let fbc = sanitizeValidMetaFbc(cookies._fbc);
+  let fbp = sanitizeValidMetaFbp(cookies._fbp);
+  try {
+    const builder = new ParamBuilder([domain]);
+    builder.processRequest(
+      host,
+      queryObj,
+      cookies,
+      safeReferer,
+      forwarded || clientIp || null,
+      req?.ip || null,
+    );
+    fbc = sanitizeValidMetaFbc(builder.getFbc()) || fbc;
+    fbp = sanitizeValidMetaFbp(builder.getFbp()) || fbp;
+  } catch {
+    // Non-blocking ParamBuilder fallback
+  }
+
+  return {
+    clientIp,
+    userAgent,
+    refererUrl,
+    ...(fbp ? { fbp } : {}),
+    ...(fbc ? { fbc } : {}),
+  };
 }
 
 function sha256Normalized(value?: string | null): string | undefined {
@@ -162,7 +292,8 @@ export async function sendMetaCapiEvent(
   userData.country = [crypto.createHash('sha256').update(country).digest('hex')];
   const xid = sha256Normalized(input.externalId);
   if (xid) userData.external_id = [xid];
-  if (input.fbp && /^fb\.\d+\.\d{10,16}\.\d{5,}$/.test(input.fbp)) userData.fbp = input.fbp;
+  const validFbp = sanitizeValidMetaFbp(input.fbp);
+  if (validFbp) userData.fbp = validFbp;
   const validFbc = sanitizeValidMetaFbc(input.fbc);
   if (validFbc) userData.fbc = validFbc;
 

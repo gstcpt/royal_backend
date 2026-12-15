@@ -21,6 +21,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import type { Response } from 'express';
 import { StorefrontCmsService } from './storefront-cms.service';
+import { extractMetaRequestContext } from './utils/meta-capi.helper';
 import {
   AiGenerateDto,
   ApplyStockLifecycleDto,
@@ -223,26 +224,12 @@ export class StorefrontCmsController {
   @Post('telemetry/track')
   @ApiOperation({ summary: 'Enregistrer un événement réel de navigation ou conversion Storefront (TrafficEvent)' })
   trackTelemetry(@Body() dto: TrackTelemetryDto, @Req() req?: any) {
-    const ua = String(req?.headers?.['user-agent'] || '');
-    const forwarded = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
-    const clientIp = String(
-      req?.headers?.['cf-connecting-ip'] ||
-        forwarded ||
-        req?.headers?.['x-real-ip'] ||
-        req?.ip ||
-        '',
-    );
-    const refererUrl = String(req?.headers?.referer || req?.headers?.origin || '');
-    const cookieHeader = String(req?.headers?.cookie || '');
-    const readCookie = (name: string) => {
-      const m = cookieHeader.match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
-      return m ? decodeURIComponent(m[1]) : undefined;
-    };
-    return this.service.recordTelemetryEvent(dto, ua, {
-      clientIp,
-      refererUrl,
-      fbp: readCookie('_fbp'),
-      fbc: readCookie('_fbc'),
+    const ctx = extractMetaRequestContext(req);
+    return this.service.recordTelemetryEvent(dto, ctx.userAgent, {
+      clientIp: ctx.clientIp,
+      refererUrl: ctx.refererUrl,
+      fbp: ctx.fbp,
+      fbc: ctx.fbc,
     });
   }
 
@@ -1098,11 +1085,13 @@ export class StorefrontCmsController {
   @Permissions('settings:update')
   @ApiOperation({ summary: 'Tester l’envoi serveur Meta Conversions API (CAPI)' })
   testMetaCapi(@Body() body: Record<string, any>, @Req() req?: any) {
-    const forwarded = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+    const ctx = extractMetaRequestContext(req);
     return this.service.testMetaCapi(body?.config || body, {
-      clientIp: String(req?.headers?.['cf-connecting-ip'] || forwarded || req?.headers?.['x-real-ip'] || req?.ip || ''),
-      userAgent: String(req?.headers?.['user-agent'] || ''),
-      refererUrl: String(req?.headers?.referer || ''),
+      clientIp: ctx.clientIp,
+      userAgent: ctx.userAgent,
+      refererUrl: ctx.refererUrl,
+      fbp: ctx.fbp,
+      fbc: ctx.fbc,
       eventId: body?.eventId ? String(body.eventId) : undefined,
     });
   }
