@@ -80,6 +80,27 @@ export function sanitizePublicMarketingPixelsConfig(raw: Record<string, any> | n
   };
 }
 
+/**
+ * Validates and preserves only authentic, unmodified Meta `_fbc` click cookies
+ * (`fb.<version>.<creation_time_ms>.<mixed_case_fbclid>`). Rejects placeholder strings
+ * (`fbclid`), truncated values (< 24 chars), or lowercased tokens so Meta CAPI never
+ * logs "Server sending modified fbclid value in fbc parameter".
+ */
+export function sanitizeValidMetaFbc(raw?: string | null): string | undefined {
+  const val = String(raw || '').trim();
+  if (!val) return undefined;
+  const match = val.match(/^fb\.(\d+)\.(\d{10,16})\.([A-Za-z0-9_-]{24,512})$/);
+  if (!match) return undefined;
+  const clickId = match[3];
+  if (/^(fbclid|null|undefined|test|true|false)$/i.test(clickId)) {
+    return undefined;
+  }
+  if (!/[A-Z]/.test(clickId) || !/[a-z]/.test(clickId)) {
+    return undefined;
+  }
+  return val;
+}
+
 function sha256Normalized(value?: string | null): string | undefined {
   const clean = String(value || '').trim().toLowerCase();
   if (!clean) return undefined;
@@ -141,8 +162,9 @@ export async function sendMetaCapiEvent(
   userData.country = [crypto.createHash('sha256').update(country).digest('hex')];
   const xid = sha256Normalized(input.externalId);
   if (xid) userData.external_id = [xid];
-  if (input.fbp && /^fb\.\d\.\d+\./.test(input.fbp)) userData.fbp = input.fbp;
-  if (input.fbc && /^fb\.\d\.\d+\./.test(input.fbc)) userData.fbc = input.fbc;
+  if (input.fbp && /^fb\.\d+\.\d{10,16}\.\d{5,}$/.test(input.fbp)) userData.fbp = input.fbp;
+  const validFbc = sanitizeValidMetaFbc(input.fbc);
+  if (validFbc) userData.fbc = validFbc;
 
   const customData: Record<string, any> = {};
   if (input.value !== undefined && Number.isFinite(Number(input.value))) {

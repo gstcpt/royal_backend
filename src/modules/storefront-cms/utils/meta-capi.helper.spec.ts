@@ -44,7 +44,7 @@ describe('Meta CAPI Helper (Data Quality, Deduplication, Real Confirmed Sales)',
         state: 'Tunis',
         country: 'TN',
         fbp: 'fb.1.1700000000000.123456',
-        fbc: 'fb.1.1700000000000.IwAR0abc',
+        fbc: 'fb.1.1700000000000.IwAR0abcDefGhiJklMnoPqRstUvWxYz123456',
         value: 299,
         currency: 'TND',
         orderId: 'CMD-202612-0009',
@@ -62,7 +62,7 @@ describe('Meta CAPI Helper (Data Quality, Deduplication, Real Confirmed Sales)',
     expect(ev.user_data.ph).toEqual([expectedPhoneHash]);
     expect(ev.user_data.country).toEqual([expectedCountryHash]);
     expect(ev.user_data.fbp).toBe('fb.1.1700000000000.123456');
-    expect(ev.user_data.fbc).toBe('fb.1.1700000000000.IwAR0abc');
+    expect(ev.user_data.fbc).toBe('fb.1.1700000000000.IwAR0abcDefGhiJklMnoPqRstUvWxYz123456');
     expect(ev.user_data.client_ip_address).toBe('197.20.10.5');
     expect(ev.custom_data.order_id).toBe('CMD-202612-0009');
   });
@@ -336,5 +336,20 @@ describe('Meta CAPI Helper (Data Quality, Deduplication, Real Confirmed Sales)',
     expect(id1).toBeTruthy();
     expect(id2).toBeTruthy();
     expect(id1).not.toBe(id2);
+
+    // 9. Reject placeholder/lowercased/truncated fbc values ("fbclid", all-lowercase, < 24 chars)
+    const fetchFbcMock = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ events_received: 1 }),
+    })) as any;
+    global.fetch = fetchFbcMock;
+    await sendMetaCapiEvent(pix, { eventName: 'PageView', fbc: 'fb.1.1797314061145.fbclid' });
+    await sendMetaCapiEvent(pix, { eventName: 'PageView', fbc: 'fb.1.1797314061145.iwzxhtbga2fhbqewa2fkaqr7' });
+    await sendMetaCapiEvent(pix, { eventName: 'PageView', fbc: 'fb.1.1797314061145.IwARshort' });
+    for (const call of fetchFbcMock.mock.calls) {
+      const sentUserData = JSON.parse(call[1].body).data[0].user_data;
+      expect(sentUserData.fbc).toBeUndefined();
+    }
   });
 });
