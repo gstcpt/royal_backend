@@ -1,7 +1,20 @@
 import * as crypto from 'node:crypto';
 
+export type MetaOrderStage = 'PENDING' | 'CONFIRMED' | 'DELIVERED' | 'CANCELLED';
+
 export interface MetaCapiEventInput {
-  eventName: 'PageView' | 'ViewContent' | 'AddToCart' | 'AddToWishlist' | 'InitiateCheckout' | 'Purchase';
+  eventName:
+    | 'PageView'
+    | 'ViewContent'
+    | 'AddToCart'
+    | 'AddToWishlist'
+    | 'InitiateCheckout'
+    | 'Purchase'
+    | 'OrderPending'
+    | 'OrderConfirmed'
+    | 'OrderDelivered'
+    | 'OrderCancelled'
+    | string;
   eventId?: string;
   eventSourceUrl?: string;
   clientIp?: string;
@@ -219,28 +232,33 @@ const REAL_CONFIRMED_SALE_STATUSES = new Set<string>([
   'DELIVERED',
 ]);
 
+const STAGE_CUSTOM_EVENT_CONFIG: Record<
+  MetaOrderStage,
+  { eventName: 'OrderPending' | 'OrderConfirmed' | 'OrderDelivered' | 'OrderCancelled'; prefix: string }
+> = {
+  PENDING: { eventName: 'OrderPending', prefix: 'order_pending' },
+  CONFIRMED: { eventName: 'OrderConfirmed', prefix: 'order_confirmed' },
+  DELIVERED: { eventName: 'OrderDelivered', prefix: 'order_delivered' },
+  CANCELLED: { eventName: 'OrderCancelled', prefix: 'order_cancelled' },
+};
+
 /**
- * Idempotently dispatches a Meta CAPI "Purchase" event and internal PURCHASE TrafficEvent
- * ONLY once an order has reached CONFIRMED (or beyond), never on unconfirmed PENDING orders.
+ * Maps an internal OrderStatus string to its Meta lifecycle stage milestone.
  */
-export async function dispatchConfirmedOrderMetaPurchase(
-  prisma: any,
-  orderId: string,
-): Promise<MetaCapiDispatchResult | null> {
-  const o: any = await prisma.order.findUnique({
-    where: { id: orderId },
-    include: { items: true, customer: true },
-  });
-  if (!o || !REAL_CONFIRMED_SALE_STATUSES.has(String(o.status)) || o.isDeleted) {
-    return null;
-  }
+export function mapOrderStatusToMetaStage(status?: string | null): MetaOrderStage | null {
+  const s = String(status || '').trim().toUpperCase();
+  if (!s) return null;
+  if (s === 'PENDING') return 'PENDING';
+  if (s === 'DELIVERED') return 'DELIVERED';
+  if (s === 'CANCELLED' || s === 'REFUNDED') return 'CANCELLED';
+  if (REAL_CONFIRMED_SALE_STATUSES.has(s)) return 'CONFIRMED';
+  return null;
+}
 
-  const gd = (o.guestData && typeof o.guestData === 'object' ? o.guestData : {}) as Record<string, any>;
-  if (gd.metaPurchaseSentAt) {
-    return null;
-  }
-
-  const ctx = gd.metaCtx || {};
+async function loadMetaDispatchContext(prisma: any): Promise<{
+  blockedByConsent: boolean;
+  pixCfg: Record<string, any> | null;
+}> {
   const [consentRow, pixSetting] = await Promise.all([
     prisma.settings.findUnique({ where: { key: 'sys.consentSettings' } }),
     prisma.settings.findUnique({ where: { key: 'sys.marketingPixels' } }),
@@ -255,9 +273,6 @@ export async function dispatchConfirmedOrderMetaPurchase(
   const bannerActive =
     consentCfg?.enabled !== false &&
     consentCfg?.functions?.blockPixelsUntilConsent !== false;
-  if (bannerActive && ctx.marketingConsent === false) {
-    return null;
-  }
 
   let pixCfg: Record<string, any> | null = null;
   try {
@@ -265,18 +280,24 @@ export async function dispatchConfirmedOrderMetaPurchase(
   } catch {
     pixCfg = null;
   }
-  if (pixCfg?.trackPurchase === false) {
-    return null;
-  }
 
-  const eventId = `purchase_${o.reference}`;
+  return { blockedByConsent: bannerActive, pixCfg };
+}
+
+function buildOrderMetaCapiInput(
+  o: any,
+  eventName: string,
+  eventId: string,
+): MetaCapiEventInput {
+  const gd = (o.guestData && typeof o.guestData === 'object' ? o.guestData : {}) as Record<string, any>;
+  const ctx = gd.metaCtx || {};
   const addr = (o.shippingAddressJson && typeof o.shippingAddressJson === 'object'
     ? o.shippingAddressJson
     : {}) as Record<string, any>;
   const [gFirst, ...gRest] = String(o.guestName || '').trim().split(/\s+/);
 
-  const res = await sendMetaCapiEvent(pixCfg, {
-    eventName: 'Purchase',
+  return {
+    eventName,
     eventId,
     eventSourceUrl: ctx.sourceUrl || undefined,
     clientIp: ctx.clientIp || undefined,
@@ -303,7 +324,42 @@ export async function dispatchConfirmedOrderMetaPurchase(
         item_price: Number(it.unitPrice || 0),
       })),
     orderId: o.reference,
+  };
+}
+
+/**
+ * Idempotently dispatches a Meta CAPI "Purchase" event and internal PURCHASE TrafficEvent
+ * ONLY once an order has reached CONFIRMED (or beyond), never on unconfirmed PENDING orders.
+ */
+export async function dispatchConfirmedOrderMetaPurchase(
+  prisma: any,
+  orderId: string,
+): Promise<MetaCapiDispatchResult | null> {
+  if (!prisma?.order?.findUnique) return null;
+  const o: any = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: { items: true, customer: true },
   });
+  if (!o || !REAL_CONFIRMED_SALE_STATUSES.has(String(o.status)) || o.isDeleted) {
+    return null;
+  }
+
+  const gd = (o.guestData && typeof o.guestData === 'object' ? o.guestData : {}) as Record<string, any>;
+  if (gd.metaPurchaseSentAt) {
+    return null;
+  }
+
+  const ctx = gd.metaCtx || {};
+  const { blockedByConsent, pixCfg } = await loadMetaDispatchContext(prisma);
+  if (blockedByConsent && ctx.marketingConsent === false) {
+    return null;
+  }
+  if (pixCfg?.trackPurchase === false) {
+    return null;
+  }
+
+  const eventId = `purchase_${o.reference}`;
+  const res = await sendMetaCapiEvent(pixCfg, buildOrderMetaCapiInput(o, 'Purchase', eventId));
 
   if (res.sent) {
     await prisma.order
@@ -340,4 +396,100 @@ export async function dispatchConfirmedOrderMetaPurchase(
   }
 
   return res;
+}
+
+/**
+ * Dispatches Meta CAPI lifecycle stage events (`OrderPending`, `OrderConfirmed`,
+ * `OrderDelivered`, `OrderCancelled`) idempotently for an order. Standard Meta `Purchase`
+ * is still emitted exclusively once on `CONFIRMED`+ (never on `PENDING`).
+ */
+export async function dispatchOrderStageMetaEvent(
+  prisma: any,
+  orderId: string,
+  stage: MetaOrderStage,
+): Promise<MetaCapiDispatchResult | null> {
+  if (!prisma?.order?.findUnique) return null;
+  const o: any = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: { items: true, customer: true },
+  });
+  if (!o || o.isDeleted) {
+    return null;
+  }
+
+  let gd = (o.guestData && typeof o.guestData === 'object' ? o.guestData : {}) as Record<string, any>;
+  const ctx = gd.metaCtx || {};
+  const { blockedByConsent, pixCfg } = await loadMetaDispatchContext(prisma);
+  if (blockedByConsent && ctx.marketingConsent === false) {
+    return null;
+  }
+  if (pixCfg?.trackPurchase === false) {
+    return null;
+  }
+
+  let lastResult: MetaCapiDispatchResult | null = null;
+  const sendSingleStage = async (targetStage: MetaOrderStage) => {
+    const stagesSent =
+      gd.metaStagesSent && typeof gd.metaStagesSent === 'object' ? { ...gd.metaStagesSent } : {};
+    if (stagesSent[targetStage]) {
+      return null;
+    }
+    const cfgStage = STAGE_CUSTOM_EVENT_CONFIG[targetStage];
+    const eventId = `${cfgStage.prefix}_${o.reference}`;
+    const res = await sendMetaCapiEvent(
+      pixCfg,
+      buildOrderMetaCapiInput(o, cfgStage.eventName, eventId),
+    );
+    if (res.sent) {
+      gd = {
+        ...gd,
+        metaStagesSent: {
+          ...stagesSent,
+          [targetStage]: new Date().toISOString(),
+        },
+      };
+      await prisma.order
+        .update({
+          where: { id: o.id },
+          data: { guestData: gd as any },
+        })
+        .catch(() => null);
+    }
+    lastResult = res;
+    return res;
+  };
+
+  if (stage === 'PENDING') {
+    await sendSingleStage('PENDING');
+    return lastResult;
+  }
+
+  if (stage === 'CONFIRMED') {
+    await sendSingleStage('CONFIRMED');
+    const purchaseRes = await dispatchConfirmedOrderMetaPurchase(prisma, orderId);
+    return purchaseRes || lastResult;
+  }
+
+  if (stage === 'DELIVERED') {
+    // If an order jumps straight to DELIVERED without an intermediate CONFIRMED trigger,
+    // ensure OrderConfirmed and standard Purchase fire first, then OrderDelivered.
+    await sendSingleStage('CONFIRMED');
+    await dispatchConfirmedOrderMetaPurchase(prisma, orderId);
+    // Refresh gd in case dispatchConfirmedOrderMetaPurchase updated metaPurchaseSentAt
+    const refreshed: any = await prisma.order
+      .findUnique({ where: { id: orderId }, select: { guestData: true } })
+      .catch(() => null);
+    if (refreshed?.guestData && typeof refreshed.guestData === 'object') {
+      gd = refreshed.guestData;
+    }
+    await sendSingleStage('DELIVERED');
+    return lastResult;
+  }
+
+  if (stage === 'CANCELLED') {
+    await sendSingleStage('CANCELLED');
+    return lastResult;
+  }
+
+  return lastResult;
 }

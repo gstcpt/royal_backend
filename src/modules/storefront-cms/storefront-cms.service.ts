@@ -19,7 +19,9 @@ import { buildDocumentPdfBuffer } from "./utils/pdf-smtp.helper";
 import { syncOrderErpDocuments } from "../orders/order-erp-cascade.helper";
 import {
   dispatchConfirmedOrderMetaPurchase,
+  dispatchOrderStageMetaEvent,
   isLikelyMetaAccessToken,
+  mapOrderStatusToMetaStage,
   sanitizePublicMarketingPixelsConfig,
   sendMetaCapiEvent,
 } from "./utils/meta-capi.helper";
@@ -10216,9 +10218,16 @@ export class StorefrontCmsService {
             });
           });
           orderUpdated = order.reference;
-          void dispatchConfirmedOrderMetaPurchase(this.prisma, order.id).catch(
-            () => null,
-          );
+          const webhookStage = mapOrderStatusToMetaStage(orderTargetStatus);
+          if (webhookStage) {
+            void dispatchOrderStageMetaEvent(this.prisma, order.id, webhookStage).catch(
+              () => null,
+            );
+          } else {
+            void dispatchConfirmedOrderMetaPurchase(this.prisma, order.id).catch(
+              () => null,
+            );
+          }
         }
       }
     }
@@ -10444,14 +10453,24 @@ export class StorefrontCmsService {
       },
     });
 
-    const mailRes = await sendLoggedSmtpEmail(this.prisma, {
-      to: recipientEmail,
-      subject: rendered.subject,
-      htmlBody: rendered.htmlBody,
-      templateId: rendered.templateId,
-      smtpCfg,
-      attachments,
-    });
+    let mailRes: { accepted: boolean; message: string };
+    try {
+      mailRes = await sendLoggedSmtpEmail(this.prisma, {
+        to: recipientEmail,
+        subject: rendered.subject,
+        htmlBody: rendered.htmlBody,
+        templateId: rendered.templateId,
+        smtpCfg,
+        attachments,
+      });
+    } catch (smtpErr: any) {
+      const rawMsg = String(smtpErr?.message || "Erreur SMTP inconnue");
+      const isAuthFailure = /535|5\.7\.8|BadCredentials|AUTH/i.test(rawMsg);
+      const userHint = isAuthFailure
+        ? `Authentification SMTP refusée pour ${smtpCfg?.user || "le compte expéditeur"} (535 BadCredentials). Veuillez régénérer un mot de passe d’application Gmail et l’enregistrer dans Administration -> Paramètres SMTP (/dashboard/root/smtp).`
+        : `Échec de l’envoi SMTP (${rawMsg}). Vérifiez la configuration dans /dashboard/root/smtp.`;
+      throw new BadRequestException(userHint);
+    }
 
     await this.prisma.auditLog.create({
       data: {

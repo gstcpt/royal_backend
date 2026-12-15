@@ -15,7 +15,11 @@ import {
   generateOrderProofToken,
   verifyOrderProofToken,
 } from "../../common/utils/security.util";
-import { dispatchConfirmedOrderMetaPurchase } from "../storefront-cms/utils/meta-capi.helper";
+import {
+  dispatchConfirmedOrderMetaPurchase,
+  dispatchOrderStageMetaEvent,
+  mapOrderStatusToMetaStage,
+} from "../storefront-cms/utils/meta-capi.helper";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import { QueryOrdersDto } from "./dto/query-orders.dto";
 import { OrderChannel, OrderStatus, PaymentMethod } from "@royal/shared-types";
@@ -680,8 +684,8 @@ export class OrdersService {
       };
     });
 
-    // Persist browser matching context; the Meta "Purchase" is sent later, server-side, only when
-    // staff CONFIRMS the order (real sale) — see sendMetaPurchaseIfConfirmed().
+    // Persist browser matching context and immediately notify Meta Conversions API of OrderPending
+    // (custom event, separate from Purchase which fires strictly on CONFIRMED+).
     try {
       const prevGd = ((createdOrder as any).guestData || {}) as Record<string, any>;
       await this.prisma.order.update({
@@ -701,6 +705,9 @@ export class OrdersService {
           } as any,
         },
       });
+      void dispatchOrderStageMetaEvent(this.prisma, createdOrder.id, "PENDING").catch(
+        () => null,
+      );
     } catch {
       // Non-blocking
     }
@@ -1287,7 +1294,14 @@ export class OrdersService {
       return reloaded || updated;
     });
 
-    void this.sendMetaPurchaseIfConfirmed(order.id).catch(() => null);
+    const stage = mapOrderStatusToMetaStage(newStatus);
+    if (stage) {
+      void dispatchOrderStageMetaEvent(this.prisma, order.id, stage).catch(
+        () => null,
+      );
+    } else {
+      void this.sendMetaPurchaseIfConfirmed(order.id).catch(() => null);
+    }
 
     return finalUpdated;
   }

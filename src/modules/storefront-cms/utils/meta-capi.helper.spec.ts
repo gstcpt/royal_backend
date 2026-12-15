@@ -1,6 +1,8 @@
 import * as crypto from 'node:crypto';
 import {
   dispatchConfirmedOrderMetaPurchase,
+  dispatchOrderStageMetaEvent,
+  mapOrderStatusToMetaStage,
   sendMetaCapiEvent,
 } from './meta-capi.helper';
 
@@ -134,5 +136,133 @@ describe('Meta CAPI Helper (Data Quality, Deduplication, Real Confirmed Sales)',
     const repeatRes = await dispatchConfirmedOrderMetaPurchase(prismaMock, orderState.id);
     expect(repeatRes).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('dispatches custom lifecycle stages OrderPending -> OrderConfirmed (+Purchase) -> OrderDelivered -> OrderCancelled idempotently', async () => {
+    const fetchMock = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ events_received: 1, fbtrace_id: 'trace-stage' }),
+    })) as any;
+    global.fetch = fetchMock;
+
+    let orderState: any = {
+      id: 'ord-stage-1',
+      reference: 'CMD-202612-9002',
+      status: 'PENDING',
+      isDeleted: false,
+      totalAmount: '220',
+      guestName: 'Amine Ben Salem',
+      guestPhone: '22998877',
+      guestEmail: 'amine@test.tn',
+      shippingAddressJson: { city: 'Tunis', state: 'Tunis', country: 'TN' },
+      guestData: { metaCtx: { clientIp: '197.1.2.3', userAgent: 'UA' } },
+      items: [{ productId: 'prod-2', quantity: 1, unitPrice: '220' }],
+      customer: null,
+    };
+
+    const prismaMock: any = {
+      order: {
+        findUnique: jest.fn(async () => orderState),
+        update: jest.fn(async ({ data }: any) => {
+          orderState = { ...orderState, ...data };
+          return orderState;
+        }),
+      },
+      settings: {
+        findUnique: jest.fn(async ({ where }: any) => {
+          if (where.key === 'sys.consentSettings') return { value: JSON.stringify({ enabled: false }) };
+          if (where.key === 'sys.marketingPixels') {
+            return {
+              value: JSON.stringify({
+                metaPixelEnabled: true,
+                metaPixelId: '1163262992987178',
+                metaCapiEnabled: true,
+                metaCapiAccessToken: 'EAATOKEN',
+                canonicalBaseUrl: 'https://royalelectro.tn',
+                trackPurchase: true,
+              }),
+            };
+          }
+          return null;
+        }),
+      },
+      trafficEvent: { create: jest.fn(async () => ({})) },
+    };
+
+    const sentEventNames = () =>
+      fetchMock.mock.calls.map((c: any[]) => {
+        const body = JSON.parse(c[1].body);
+        return { name: body.data[0].event_name, id: body.data[0].event_id };
+      });
+
+    // 1. Order created (PENDING) -> sends OrderPending only, NO Purchase
+    await dispatchOrderStageMetaEvent(prismaMock, orderState.id, 'PENDING');
+    expect(sentEventNames()).toEqual([
+      { name: 'OrderPending', id: 'order_pending_CMD-202612-9002' },
+    ]);
+    expect(prismaMock.trafficEvent.create).not.toHaveBeenCalled();
+
+    // 2. Repeating PENDING is idempotent
+    await dispatchOrderStageMetaEvent(prismaMock, orderState.id, 'PENDING');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 3. Order CONFIRMED -> sends OrderConfirmed + standard Purchase (exactly once)
+    orderState = { ...orderState, status: 'CONFIRMED' };
+    await dispatchOrderStageMetaEvent(prismaMock, orderState.id, 'CONFIRMED');
+    expect(sentEventNames()).toEqual([
+      { name: 'OrderPending', id: 'order_pending_CMD-202612-9002' },
+      { name: 'OrderConfirmed', id: 'order_confirmed_CMD-202612-9002' },
+      { name: 'Purchase', id: 'purchase_CMD-202612-9002' },
+    ]);
+    expect(prismaMock.trafficEvent.create).toHaveBeenCalledTimes(1);
+
+    // 4. Order DELIVERED -> sends OrderDelivered without duplicating OrderConfirmed or Purchase
+    orderState = { ...orderState, status: 'DELIVERED' };
+    await dispatchOrderStageMetaEvent(prismaMock, orderState.id, 'DELIVERED');
+    expect(sentEventNames()).toEqual([
+      { name: 'OrderPending', id: 'order_pending_CMD-202612-9002' },
+      { name: 'OrderConfirmed', id: 'order_confirmed_CMD-202612-9002' },
+      { name: 'Purchase', id: 'purchase_CMD-202612-9002' },
+      { name: 'OrderDelivered', id: 'order_delivered_CMD-202612-9002' },
+    ]);
+    expect(prismaMock.trafficEvent.create).toHaveBeenCalledTimes(1);
+
+    // 5. Direct PENDING -> DELIVERED jump triggers OrderConfirmed + Purchase + OrderDelivered
+    const fetchJumpMock = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ events_received: 1, fbtrace_id: 'trace-jump' }),
+    })) as any;
+    global.fetch = fetchJumpMock;
+    let jumpOrder: any = {
+      ...orderState,
+      id: 'ord-jump-1',
+      reference: 'CMD-202612-9003',
+      status: 'DELIVERED',
+      guestData: { metaCtx: { clientIp: '197.1.2.3', userAgent: 'UA' } },
+    };
+    const jumpPrisma: any = {
+      ...prismaMock,
+      order: {
+        findUnique: jest.fn(async () => jumpOrder),
+        update: jest.fn(async ({ data }: any) => {
+          jumpOrder = { ...jumpOrder, ...data };
+          return jumpOrder;
+        }),
+      },
+      trafficEvent: { create: jest.fn(async () => ({})) },
+    };
+    await dispatchOrderStageMetaEvent(jumpPrisma, jumpOrder.id, 'DELIVERED');
+    const jumpEvents = fetchJumpMock.mock.calls.map((c: any[]) => JSON.parse(c[1].body).data[0].event_name);
+    expect(jumpEvents).toEqual(['OrderConfirmed', 'Purchase', 'OrderDelivered']);
+
+    // 6. Status mapping covers lifecycle & cancellations cleanly
+    expect(mapOrderStatusToMetaStage('PENDING')).toBe('PENDING');
+    expect(mapOrderStatusToMetaStage('CONFIRMED')).toBe('CONFIRMED');
+    expect(mapOrderStatusToMetaStage('OUT_FOR_DELIVERY')).toBe('CONFIRMED');
+    expect(mapOrderStatusToMetaStage('DELIVERED')).toBe('DELIVERED');
+    expect(mapOrderStatusToMetaStage('CANCELLED')).toBe('CANCELLED');
+    expect(mapOrderStatusToMetaStage('REFUNDED')).toBe('CANCELLED');
   });
 });
