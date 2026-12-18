@@ -9246,6 +9246,9 @@ export class StorefrontCmsService {
       if (!isRoot && val.metaCatalogFeedToken) {
         val.metaCatalogFeedToken = "********";
       }
+      if (!isRoot && val.metaCatalogAccessToken) {
+        val.metaCatalogAccessToken = "********";
+      }
       return {
         ...data,
         value: {
@@ -9350,6 +9353,9 @@ export class StorefrontCmsService {
       }
       if (nextPix.metaCatalogFeedToken === "********") {
         nextPix.metaCatalogFeedToken = existing.metaCatalogFeedToken || "";
+      }
+      if (nextPix.metaCatalogAccessToken === "********") {
+        nextPix.metaCatalogAccessToken = existing.metaCatalogAccessToken || "";
       }
       if (
         isLikelyMetaAccessToken(nextPix.facebookDomainVerification) &&

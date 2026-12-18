@@ -1,17 +1,21 @@
 import {
+  BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
-  ConflictException,
-  BadRequestException,
-  ForbiddenException,
 } from '@nestjs/common';
-import * as crypto from 'node:crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { CreateProductDto } from './dto/create-product.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { QueryProductsDto } from './dto/query-products.dto';
 import { StorefrontQueryDto } from './dto/storefront-query.dto';
-import { escapeCsvCell } from './csv-escape';
+import {
+  generateMetaCatalogCsvFeed,
+  generateMetaCatalogXmlFeed,
+  pushMetaCatalogBatch,
+  resolveProductFeedImageBinary,
+  triggerNonBlockingMetaCatalogSync,
+} from './meta-catalog-feed.helper';
 import { generateSlug, toDecimal } from '@royal/shared-utils';
 import { ProductStatus } from '@royal/shared-types';
 
@@ -1092,6 +1096,7 @@ export class ProductsService {
       ).catch(() => null);
     }
 
+    triggerNonBlockingMetaCatalogSync(this.prisma, [newProduct.id]);
     return this.findById(newProduct.id);
   }
 
@@ -1328,6 +1333,7 @@ export class ProductsService {
       }
     }
 
+    triggerNonBlockingMetaCatalogSync(this.prisma, [id]);
     return this.findById(id);
   }
 
@@ -1350,6 +1356,8 @@ export class ProductsService {
         status: ProductStatus.DISCONTINUED,
       },
     });
+
+    triggerNonBlockingMetaCatalogSync(this.prisma, [id]);
 
     return {
       success: true,
@@ -1380,6 +1388,8 @@ export class ProductsService {
       data: { status: nextStatus },
     });
 
+    triggerNonBlockingMetaCatalogSync(this.prisma, [id]);
+
     return {
       id: updated.id,
       status: updated.status,
@@ -1391,130 +1401,21 @@ export class ProductsService {
    * Generates a live Meta Commerce Manager CSV product feed using dynamic settings from sys.marketingPixels.
    */
   async getMetaCatalogCsv(token?: string): Promise<string> {
-    const setting = await this.prisma.settings.findUnique({
-      where: { key: 'sys.marketingPixels' },
-    });
-    let pix: Record<string, any> = {};
-    if (setting?.value) {
-      try {
-        pix = JSON.parse(setting.value);
-      } catch {
-        pix = {};
-      }
-    }
+    return generateMetaCatalogCsvFeed(this.prisma, token);
+  }
 
-    if (pix.metaCatalogEnabled === false) {
-      throw new NotFoundException('Catalogue Meta désactivé.');
-    }
+  /**
+   * Generates a live Meta / Google RSS 2.0 XML product feed using dynamic settings from sys.marketingPixels.
+   */
+  async getMetaCatalogXml(token?: string): Promise<string> {
+    return generateMetaCatalogXmlFeed(this.prisma, token);
+  }
 
-    const expectedToken = String(pix.metaCatalogFeedToken || '').trim();
-    if (expectedToken) {
-      const provided = String(token || '').trim();
-      const a = Buffer.from(provided);
-      const b = Buffer.from(expectedToken);
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        throw new ForbiddenException('Jeton de flux catalogue Meta invalide.');
-      }
-    }
+  async getFeedImage(productId: string) {
+    return resolveProductFeedImageBinary(this.prisma, productId);
+  }
 
-    const rawBase = String(pix.canonicalBaseUrl || process.env.FRONTEND_URL || 'https://royalelectro.tn')
-      .trim()
-      .replace(/\/+$/, '');
-    const baseOrigin = /^https?:\/\//i.test(rawBase) ? rawBase : 'https://royalelectro.tn';
-    const currency = String(pix.metaCatalogCurrency || 'TND').trim().toUpperCase() || 'TND';
-    const includeOos = pix.metaCatalogIncludeOutOfStock !== false;
-    const defaultCategory = String(
-      pix.metaCatalogDefaultCategory || 'Home & Garden > Kitchen & Dining > Kitchen Appliances',
-    ).trim();
-
-    const products = await this.prisma.product.findMany({
-      where: {
-        status: ProductStatus.ACTIVE,
-        deletedAt: null,
-      },
-      include: {
-        brand: { select: { name: true } },
-        category: { select: { name: true } },
-        images: { orderBy: [{ isPrimary: 'desc' }, { sortOrder: 'asc' }] },
-        variants: {
-          where: { isActive: true },
-          include: {
-            stock: { select: { physicalQty: true, reservedQty: true } },
-          },
-        },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    const stripHtml = (val: unknown): string =>
-      String(val ?? '')
-        .replace(/<[^>]*>/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-    const headers = [
-      'id',
-      'title',
-      'description',
-      'availability',
-      'condition',
-      'price',
-      'sale_price',
-      'link',
-      'image_link',
-      'brand',
-      'google_product_category',
-      'custom_label_0',
-    ];
-
-    const rows: string[] = [headers.join(',')];
-
-    for (const p of products) {
-      const totalStock = (p.variants || []).reduce((acc, v) => {
-        const vStock = (v.stock || []).reduce(
-          (sAcc, s) => sAcc + Math.max(0, Number(s.physicalQty || 0) - Number(s.reservedQty || 0)),
-          0,
-        );
-        return acc + vStock;
-      }, 0);
-
-      if (!includeOos && totalStock <= 0) continue;
-
-      const primaryVar = (p.variants || [])[0] as any;
-      const sellingPrice = Number(primaryVar?.sellingPrice || p.sellingPrice || 0);
-      const promoRaw =
-        p.discountPrice != null
-          ? Number(p.discountPrice)
-          : primaryVar?.promoPrice
-            ? Number(primaryVar.promoPrice)
-            : 0;
-      const hasPromo = promoRaw > 0 && promoRaw < sellingPrice;
-
-      const rawImg = p.images?.[0]?.url || '/images/royal-logo.jpg';
-      const imageLink = rawImg.startsWith('http')
-        ? rawImg
-        : `${baseOrigin}${rawImg.startsWith('/') ? '' : '/'}${rawImg}`;
-
-      const desc = stripHtml(p.shortDescription || p.description || p.name).slice(0, 4900) || p.name;
-
-      rows.push(
-        [
-          escapeCsvCell(p.id),
-          escapeCsvCell(String(p.name || '').slice(0, 150)),
-          escapeCsvCell(desc),
-          escapeCsvCell(totalStock > 0 ? 'in stock' : 'out of stock'),
-          'new',
-          escapeCsvCell(`${sellingPrice.toFixed(3)} ${currency}`),
-          hasPromo ? escapeCsvCell(`${promoRaw.toFixed(3)} ${currency}`) : '',
-          escapeCsvCell(`${baseOrigin}/articles/${p.slug}`),
-          escapeCsvCell(imageLink),
-          escapeCsvCell(p.brand?.name || 'Royal'),
-          escapeCsvCell(p.category?.name || defaultCategory),
-          escapeCsvCell(p.sku || ''),
-        ].join(','),
-      );
-    }
-
-    return rows.join('\n');
+  async syncMetaCatalog(overrideConfig?: Record<string, any>) {
+    return pushMetaCatalogBatch(this.prisma, { overrideConfig });
   }
 }

@@ -75,8 +75,46 @@ export class ProductsController {
     const csv = await this.productsService.getMetaCatalogCsv(token);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'inline; filename="royal-meta-catalog.csv"');
-    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
     return res.send(csv);
+  }
+
+  @Public()
+  @Get('meta-catalog.xml')
+  @ApiOperation({ summary: 'Flux XML (RSS 2.0 Google/Meta) dynamique du catalogue produits' })
+  async getMetaCatalogXml(
+    @Query('token') token: string | undefined,
+    @Res() res: Response,
+  ) {
+    const xml = await this.productsService.getMetaCatalogXml(token);
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline; filename="royal-meta-catalog.xml"');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    return res.send(xml);
+  }
+
+  @Post('meta-catalog/sync')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
+  @Permissions('settings:update')
+  @ApiOperation({ summary: 'Pousser manuellement le catalogue complet vers Meta Catalog Batch API' })
+  syncMetaCatalog(@Body() body?: Record<string, any>) {
+    return this.productsService.syncMetaCatalog(body?.config || body);
+  }
+
+  @Public()
+  @Get(':id/feed-image')
+  @ApiOperation({ summary: 'Image HTTP propre pour le flux Meta Catalog (fallback data:image)' })
+  async getFeedImage(@Param('id') id: string, @Res() res: Response) {
+    const img = await this.productsService.getFeedImage(id);
+    if (img.buffer && img.mimeType) {
+      res.setHeader('Content-Type', img.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.send(img.buffer);
+    }
+    return res.redirect(302, img.redirectPath || '/images/royal-logo.jpg');
   }
 
   @Public()

@@ -8,10 +8,22 @@ import { AdjustStockDto } from './dto/adjust-stock.dto';
 import { ReserveStockDto } from './dto/reserve-stock.dto';
 import { QueryStockDto } from './dto/query-stock.dto';
 import { Prisma, StockMovementType } from '@prisma/client';
+import { triggerNonBlockingMetaCatalogSync } from '../products/meta-catalog-feed.helper';
 
 @Injectable()
 export class InventoryService {
   constructor(private readonly prisma: PrismaService) {}
+
+  private syncVariantProductToMetaCatalog(variantId: string): void {
+    this.prisma.productVariant
+      ?.findUnique?.({ where: { id: variantId }, select: { productId: true } })
+      .then((v) => {
+        if (v?.productId) {
+          triggerNonBlockingMetaCatalogSync(this.prisma, [v.productId]);
+        }
+      })
+      .catch(() => null);
+  }
 
   async findAll(query: QueryStockDto) {
     const { page = 1, limit = 20, warehouseId, search, lowStockOnly } = query;
@@ -220,11 +232,13 @@ export class InventoryService {
         },
       });
     };
-    return txClient ? run(txClient) : this.prisma.$transaction(run);
+    const updated = await (txClient ? run(txClient) : this.prisma.$transaction(run));
+    this.syncVariantProductToMetaCatalog(dto.variantId);
+    return updated;
   }
 
   async reserveStock(dto: ReserveStockDto, userId: string) {
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       const stock = await tx.stock.findUnique({
         where: {
           variantId_warehouseId: {
@@ -271,10 +285,12 @@ export class InventoryService {
         },
       });
     });
+    this.syncVariantProductToMetaCatalog(dto.variantId);
+    return updated;
   }
 
   async releaseStock(dto: ReserveStockDto, userId: string) {
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       const stock = await tx.stock.findUnique({
         where: {
           variantId_warehouseId: {
@@ -314,6 +330,8 @@ export class InventoryService {
         },
       });
     });
+    this.syncVariantProductToMetaCatalog(dto.variantId);
+    return updated;
   }
 
   async deductStock(
@@ -378,7 +396,9 @@ export class InventoryService {
         },
       });
     };
-    return txClient ? run(txClient) : this.prisma.$transaction(run);
+    const updated = await (txClient ? run(txClient) : this.prisma.$transaction(run));
+    this.syncVariantProductToMetaCatalog(variantId);
+    return updated;
   }
 
   async findMovements(query: {
