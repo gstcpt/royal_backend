@@ -375,12 +375,90 @@ describe('Meta CAPI Helper (Data Quality, Deduplication, Real Confirmed Sales)',
     const extractedPoisoned = extractMetaRequestContext({
       headers: {
         host: 'royalelectro.tn',
-        cookie: '_fbc=fb.1.1797314061145.fbclid; _fbp=fb.1.1797314061145.987654321',
+        cookie: '_fbc=fb.1.1797314061145.fbclid; _fbp=fb.1.1797314061145.987654321; _royal_xid=rx_testsession987',
         referer: 'https://royalelectro.tn/?fbclid=fbclid',
       },
       query: { fbclid: 'fbclid' },
     });
     expect(extractedPoisoned.fbc).toBeUndefined();
     expect(extractedPoisoned.fbp).toBeTruthy();
+    expect(extractedPoisoned.externalId).toBe('rx_testsession987');
+  });
+
+  it('fires Purchase immediately on PENDING when metaPurchaseTrigger is ON_ORDER_SUBMIT and never duplicates on CONFIRMED/DELIVERED', async () => {
+    const fetchMock = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ events_received: 1, fbtrace_id: 'trace-submit-1' }),
+    })) as any;
+    global.fetch = fetchMock;
+
+    let orderState: any = {
+      id: 'ord-instant-1',
+      reference: 'CMD-202612-8888',
+      status: 'PENDING',
+      isDeleted: false,
+      totalAmount: '299',
+      guestName: 'Amine Gharbi',
+      guestPhone: '22999888',
+      guestEmail: null,
+      shippingAddressJson: { city: 'Ariana', state: 'Ariana', country: 'TN' },
+      guestData: { metaCtx: { clientIp: '197.5.6.7', userAgent: 'UA', externalId: 'rx_abc123' } },
+      items: [{ productId: 'prod_dok_0010', quantity: 1, unitPrice: '299' }],
+      customer: null,
+    };
+
+    const prismaMock: any = {
+      order: {
+        findUnique: jest.fn(async () => orderState),
+        update: jest.fn(async ({ data }: any) => {
+          orderState = { ...orderState, ...data };
+          return orderState;
+        }),
+      },
+      settings: {
+        findUnique: jest.fn(async ({ where }: any) =>
+          where.key === 'sys.marketingPixels'
+            ? {
+                value: JSON.stringify({
+                  metaPixelEnabled: true,
+                  metaPixelId: '1163262992987178',
+                  metaCapiEnabled: true,
+                  metaCapiAccessToken: 'EAATOKEN',
+                  metaPurchaseTrigger: 'ON_ORDER_SUBMIT',
+                  canonicalBaseUrl: 'https://royalelectro.tn',
+                }),
+              }
+            : null,
+        ),
+      },
+      trafficEvent: { create: jest.fn(async () => ({ id: 'te-1' })) },
+    };
+
+    await dispatchOrderStageMetaEvent(prismaMock, 'ord-instant-1', 'PENDING');
+    orderState = { ...orderState, status: 'CONFIRMED' };
+    await dispatchOrderStageMetaEvent(prismaMock, 'ord-instant-1', 'CONFIRMED', {
+      oldStatus: 'PENDING',
+      newStatus: 'CONFIRMED',
+    });
+    orderState = { ...orderState, status: 'DELIVERED' };
+    await dispatchOrderStageMetaEvent(prismaMock, 'ord-instant-1', 'DELIVERED', {
+      oldStatus: 'CONFIRMED',
+      newStatus: 'DELIVERED',
+    });
+
+    const sentEvents = fetchMock.mock.calls.map((c: any) => JSON.parse(c[1].body).data[0]);
+    const purchases = sentEvents.filter((e: any) => e.event_name === 'Purchase');
+    expect(purchases).toHaveLength(1);
+    expect(purchases[0].event_id).toBe('purchase_CMD-202612-8888');
+    expect(purchases[0].user_data.external_id).toEqual([
+      crypto.createHash('sha256').update('rx_abc123').digest('hex'),
+    ]);
+    expect(sentEvents.map((e: any) => e.event_name)).toEqual([
+      'OrderPending',
+      'Purchase',
+      'OrderConfirmed',
+      'OrderDelivered',
+    ]);
   });
 });

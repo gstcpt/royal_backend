@@ -151,6 +151,7 @@ export function extractMetaRequestContext(
   refererUrl: string;
   fbp?: string;
   fbc?: string;
+  externalId?: string;
 } {
   const forwarded = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
   const clientIp = String(
@@ -207,6 +208,7 @@ export function extractMetaRequestContext(
 
   let fbc = sanitizeValidMetaFbc(cookies._fbc);
   let fbp = sanitizeValidMetaFbp(cookies._fbp);
+  const externalId = String(cookies._royal_xid || '').trim() || undefined;
   try {
     const builder = new ParamBuilder([domain]);
     builder.processRequest(
@@ -229,6 +231,7 @@ export function extractMetaRequestContext(
     refererUrl,
     ...(fbp ? { fbp } : {}),
     ...(fbc ? { fbc } : {}),
+    ...(externalId ? { externalId } : {}),
   };
 }
 
@@ -465,7 +468,7 @@ function buildOrderMetaCapiInput(
     userAgent: ctx.userAgent || undefined,
     fbp: ctx.fbp || undefined,
     fbc: ctx.fbc || undefined,
-    externalId: o.customerId || o.guestPhone || o.guestEmail || o.reference,
+    externalId: ctx.externalId || o.customerId || o.guestPhone || o.guestEmail || o.reference,
     email: o.guestEmail || o.customer?.email || addr.email,
     phone: o.guestPhone || o.customer?.phone || addr.phone,
     firstName: o.customer?.firstName || addr.firstName || gFirst,
@@ -512,13 +515,21 @@ async function withOrderMetaLock<T>(orderId: string, fn: () => Promise<T>): Prom
 async function dispatchConfirmedOrderMetaPurchaseUnlocked(
   prisma: any,
   orderId: string,
+  allowPendingStatus = false,
 ): Promise<MetaCapiDispatchResult | null> {
   if (!prisma?.order?.findUnique) return null;
   const o: any = await prisma.order.findUnique({
     where: { id: orderId },
     include: { items: true, customer: true },
   });
-  if (!o || !REAL_CONFIRMED_SALE_STATUSES.has(String(o.status)) || o.isDeleted) {
+  if (!o || o.isDeleted) {
+    return null;
+  }
+  const st = String(o.status || '').trim().toUpperCase();
+  if (st === 'CANCELLED' || st === 'REFUNDED') {
+    return null;
+  }
+  if (!allowPendingStatus && !REAL_CONFIRMED_SALE_STATUSES.has(st)) {
     return null;
   }
 
@@ -658,6 +669,10 @@ export async function dispatchOrderStageMetaEvent(
 
     if (stage === 'PENDING') {
       await sendSingleStage('PENDING');
+      if (pixCfg?.metaPurchaseTrigger === 'ON_ORDER_SUBMIT') {
+        const purchaseRes = await dispatchConfirmedOrderMetaPurchaseUnlocked(prisma, orderId, true);
+        if (purchaseRes) return purchaseRes;
+      }
       return lastResult;
     }
 

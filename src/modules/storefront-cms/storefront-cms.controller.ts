@@ -230,6 +230,7 @@ export class StorefrontCmsController {
       refererUrl: ctx.refererUrl,
       fbp: ctx.fbp,
       fbc: ctx.fbc,
+      externalId: ctx.externalId,
     });
   }
 

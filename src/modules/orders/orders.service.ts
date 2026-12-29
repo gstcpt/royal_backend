@@ -47,7 +47,7 @@ export class OrdersService {
   async create(
     dto: CreateOrderDto,
     userId?: string,
-    reqCtx?: { clientIp?: string; userAgent?: string; refererUrl?: string; fbp?: string; fbc?: string },
+    reqCtx?: { clientIp?: string; userAgent?: string; refererUrl?: string; fbp?: string; fbc?: string; externalId?: string },
   ) {
     if (!dto.items || dto.items.length === 0) {
       throw new BadRequestException("Le panier de commande est vide.");
@@ -701,6 +701,7 @@ export class OrdersService {
               sourceUrl: reqCtx?.refererUrl || null,
               fbp: sanitizeValidMetaFbp(reqCtx?.fbp) || null,
               fbc: sanitizeValidMetaFbc(reqCtx?.fbc) || null,
+              externalId: reqCtx?.externalId || null,
               marketingConsent: dto.marketingConsent === true,
               capturedAt: new Date().toISOString(),
             },

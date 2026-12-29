@@ -1837,7 +1837,7 @@ export class StorefrontCmsService {
   async recordTelemetryEvent(
     dto: TrackTelemetryDto,
     userAgent = "",
-    reqCtx?: { clientIp?: string; refererUrl?: string; fbp?: string; fbc?: string },
+    reqCtx?: { clientIp?: string; refererUrl?: string; fbp?: string; fbc?: string; externalId?: string },
   ) {
     try {
       const cleanSession =
@@ -1927,9 +1927,9 @@ export class StorefrontCmsService {
               userAgent,
               fbp: sanitizeValidMetaFbp(reqCtx?.fbp) || sanitizeValidMetaFbp(meta.fbp),
               fbc: sanitizeValidMetaFbc(reqCtx?.fbc) || sanitizeValidMetaFbc(meta.fbc),
-              externalId: meta.external_id
-                ? String(meta.external_id)
-                : cleanSession,
+              externalId:
+                reqCtx?.externalId ||
+                (meta.external_id ? String(meta.external_id) : cleanSession),
               country: "TN",
               value:
                 meta.value !== undefined ? Number(meta.value) : undefined,
@@ -1937,6 +1937,11 @@ export class StorefrontCmsService {
               contentIds: Array.isArray(meta.content_ids)
                 ? meta.content_ids
                 : undefined,
+              contents: Array.isArray(meta.contents)
+                ? meta.contents
+                : undefined,
+              numItems:
+                meta.num_items !== undefined ? Number(meta.num_items) : undefined,
               contentName: meta.content_name
                 ? String(meta.content_name)
                 : dto.pageTitle
