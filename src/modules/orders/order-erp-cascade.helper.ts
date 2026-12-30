@@ -95,6 +95,20 @@ function mapPaymentMethodToTreasury(
   return "CASH";
 }
 
+function isOnlineOrPosImmediatePaid(order: any, orderPayments: any[]): boolean {
+  if (String(order?.channel || "").toUpperCase() === "POS") {
+    return true;
+  }
+  if (
+    Array.isArray(orderPayments) &&
+    orderPayments.some((p) => String(p?.status || "").toUpperCase() === "COMPLETED")
+  ) {
+    return true;
+  }
+  const method = String(orderPayments?.[0]?.method || "").toUpperCase();
+  return ["CARD", "CARD_ONLINE", "FLOUCI", "KONNECT"].includes(method);
+}
+
 async function allocateUniqueInvoiceNumber(
   tx: any,
   existingSysInvoices: any[],
@@ -589,7 +603,13 @@ export async function syncOrderErpDocuments(
         }
       }
 
-      // 2. Upsert Bon de Sortie (DISPATCHED)
+      // 2. Upsert Bon de Sortie (PACKED at CONFIRMED/PREPARING, DISPATCHED at SHIPPED/DELIVERED)
+      const isDispatchedStage = new Set<string>([
+        OrderStatus.SHIPPED,
+        OrderStatus.OUT_FOR_DELIVERY,
+        OrderStatus.DELIVERED,
+      ]).has(targetStatus);
+      const bsStatus = isDispatchedStage ? "DISPATCHED" : "PACKED";
       const bsReference = existingStockOut?.reference || `BS-${cleanOrderRef}`;
       const bsItems = orderItems.map((it) => ({
         variantId: it.variantId || undefined,
@@ -616,13 +636,15 @@ export async function syncOrderErpDocuments(
         destinationAddress: coords.customerAddress,
         destinationCity: coords.customerCity,
         customerEmail: coords.customerEmail,
-        status: "DISPATCHED",
+        status: bsStatus,
         operatorName: existingStockOut?.operatorName || operatorName,
         totalPieces,
         packageCount: Math.max(1, existingStockOut?.packageCount || 1),
         stockApplied: true,
         createdAt: existingStockOut?.createdAt || nowIso,
-        dispatchedAt: existingStockOut?.dispatchedAt || nowIso,
+        dispatchedAt: isDispatchedStage
+          ? existingStockOut?.dispatchedAt || nowIso
+          : existingStockOut?.dispatchedAt || null,
         items: bsItems.length > 0 ? bsItems : existingStockOut?.items || [],
       };
 
@@ -634,7 +656,14 @@ export async function syncOrderErpDocuments(
       await writeJsonSetting(tx, "sys.stockOuts", stockOuts, operatorName);
       resultSummary.stockOutReference = bsReference;
 
-      // 3. Upsert Paid Facture (sys.invoicesList + Prisma Invoice)
+      // 3. Upsert Facture: UNPAID at CONFIRMED (for COD/Bank Transfer), PAID strictly at DELIVERED or Immediate Online/POS Paid
+      const orderPayments: any[] = Array.isArray(order.payments)
+        ? order.payments
+        : [];
+      const isPaidNow =
+        targetStatus === OrderStatus.DELIVERED ||
+        isOnlineOrPosImmediatePaid(order, orderPayments);
+
       const existingInvIdx = invoicesList.findIndex(
         (inv) => normalizeOrderRef(inv?.orderReference) === cleanOrderRef,
       );
@@ -651,7 +680,12 @@ export async function syncOrderErpDocuments(
         (await allocateUniqueInvoiceNumber(tx, invoicesList));
 
       const financials = buildInvoiceFinancials(order, defaultVatRate);
-      const paidAtIso = existingSysInv?.paidAt || nowIso;
+      const paidAtDate = isPaidNow
+        ? existingDbInv?.paidAt || now
+        : null;
+      const paidAtIso = isPaidNow
+        ? existingSysInv?.paidAt || paidAtDate?.toISOString?.() || nowIso
+        : null;
       const dueDateIso =
         existingSysInv?.dueDate ||
         new Date(now.getTime() + 15 * 86400000).toISOString().slice(0, 10);
@@ -670,7 +704,7 @@ export async function syncOrderErpDocuments(
         customerAddress: coords.customerAddress,
         customerCity: coords.customerCity,
         type: existingSysInv?.type || "STANDARD",
-        status: "PAID",
+        status: isPaidNow ? "PAID" : "UNPAID",
         warehouseId: warehouse?.id || existingSysInv?.warehouseId,
         stockApplied: true,
         totalHt: financials.totalHt,
@@ -696,7 +730,7 @@ export async function syncOrderErpDocuments(
           where: { id: existingDbInv.id },
           data: {
             number: invoiceNumber,
-            paidAt: existingDbInv.paidAt || now,
+            paidAt: paidAtDate,
             totalAmount: financials.totalTtc,
           },
         });
@@ -705,225 +739,242 @@ export async function syncOrderErpDocuments(
           .upsert({
             where: { number: invoiceNumber },
             update: {
-              paidAt: now,
+              paidAt: paidAtDate,
               totalAmount: financials.totalTtc,
             },
             create: {
               orderId: order.id,
               number: invoiceNumber,
               issuedAt: now,
-              paidAt: now,
+              paidAt: paidAtDate,
               totalAmount: financials.totalTtc,
             },
           })
           .catch(() => null);
       }
 
-      // 4. Mark Prisma Payment COMPLETED & Credit Caisse (idempotent)
-      const orderPayments: any[] = Array.isArray(order.payments)
-        ? order.payments
-        : [];
-      if (orderPayments.length > 0) {
-        await tx.payment.updateMany({
-          where: {
-            orderId: order.id,
-            status: { not: PaymentStatus.COMPLETED },
-          },
-          data: {
-            status: PaymentStatus.COMPLETED,
-            paidAt: now,
-          },
-        });
-      } else {
-        await tx.payment
-          .create({
-            data: {
+      // 4. Only mark Payment COMPLETED & Credit Caisse when PAID (DELIVERED or Immediate Online/POS Paid)
+      if (isPaidNow) {
+        if (orderPayments.length > 0) {
+          await tx.payment.updateMany({
+            where: {
               orderId: order.id,
-              amount: financials.totalTtc,
-              currency: "TND",
-              method: PaymentMethod.CASH_ON_DELIVERY,
+              status: { not: PaymentStatus.COMPLETED },
+            },
+            data: {
               status: PaymentStatus.COMPLETED,
               paidAt: now,
-              idempotencyKey: `PAY-ERP-${order.reference}`,
             },
-          })
-          .catch(() => null);
-      }
-
-      const inflowCount = treasuryTransactions.filter(
-        (t) =>
-          t?.type === "INFLOW" &&
-          (t?.id === `tx-ord-${order.id}` ||
-            normalizeOrderRef(t?.orderReference) === cleanOrderRef),
-      ).length;
-      const reversalCount = treasuryTransactions.filter(
-        (t) =>
-          t?.type === "OUTFLOW" &&
-          (t?.id === `tx-rev-${order.id}` ||
-            normalizeOrderRef(t?.orderReference) === cleanOrderRef),
-      ).length;
-
-      if (inflowCount <= reversalCount && financials.totalTtc > 0) {
-        const resolved = await resolveTargetCashAccount(
-          tx,
-          treasuryAccounts,
-          nowIso,
-          genCfg?.address || "Royal Luxury Living",
-        );
-        treasuryAccounts = resolved.accounts;
-        const targetAccount = treasuryAccounts[resolved.targetIndex];
-        const primaryMethod = mapPaymentMethodToTreasury(
-          orderPayments[0]?.method,
-        );
-
-        const newTxRecord = {
-          id: `tx-ord-${order.id}`,
-          reference: `ENC-${cleanOrderRef}`,
-          orderReference: cleanOrderRef,
-          invoiceNumber,
-          customerName: coords.customerName,
-          customerPhone: coords.customerPhone,
-          customerAddress: coords.customerAddress,
-          customerCity: coords.customerCity,
-          type: "INFLOW",
-          method: primaryMethod,
-          amount: financials.totalTtc,
-          label: `Encaissement ${invoiceNumber} — Commande ${cleanOrderRef} (${coords.customerName})`,
-          account: targetAccount.name,
-          accountCode: targetAccount.code,
-          operator: operatorName,
-          createdAt: nowIso,
-        };
-
-        treasuryTransactions = [newTxRecord, ...treasuryTransactions];
-        treasuryAccounts[resolved.targetIndex] = {
-          ...targetAccount,
-          currentBalanceTnd: roundTnd(
-            Number(targetAccount.currentBalanceTnd || 0) + financials.totalTtc,
-          ),
-          lastMovementAmountTnd: financials.totalTtc,
-          lastMovementDate: nowIso,
-        };
-
-        await writeJsonSetting(
-          tx,
-          "sys.treasuryTransactions",
-          treasuryTransactions,
-          operatorName,
-        );
-        await writeJsonSetting(
-          tx,
-          "sys.treasuryAccounts",
-          treasuryAccounts,
-          operatorName,
-        );
-        resultSummary.caisseCredited = true;
-      }
-
-      // 5. On DELIVERED -> mark Bon de Livraison (Delivery + sys.deliverySlips) as DELIVERED
-      if (targetStatus === OrderStatus.DELIVERED) {
-        const existingSlipIdx = deliverySlips.findIndex(
-          (s) =>
-            normalizeOrderRef(s?.orderReference) === cleanOrderRef ||
-            (order.delivery?.trackingNumber &&
-              s?.trackingNumber === order.delivery.trackingNumber) ||
-            (order.delivery?.id && s?.id === order.delivery.id),
-        );
-        const existingSlip =
-          existingSlipIdx >= 0 ? deliverySlips[existingSlipIdx] : null;
-
-        const hasDelivery =
-          order.fulfillmentType !== "SHOWROOM_PICKUP" &&
-          (Boolean(order.delivery) ||
-            Boolean(order.deliveryCompanyId) ||
-            Boolean(existingSlip));
-
-        if (hasDelivery) {
-          const trackingNumber =
-            order.delivery?.trackingNumber ||
-            existingSlip?.trackingNumber ||
-            (await allocateUniqueDeliveryTracking(tx, deliverySlips));
-
-          const deliveredAt = order.delivery?.deliveredAt || now;
-          const deliveredAtIso = deliveredAt.toISOString();
-
-          if (order.delivery) {
-            await tx.delivery.update({
-              where: { id: order.delivery.id },
+          });
+        } else {
+          await tx.payment
+            .create({
               data: {
-                status: DeliveryStatus.DELIVERED,
-                deliveredAt,
-                trackingNumber,
+                orderId: order.id,
+                amount: financials.totalTtc,
+                currency: "TND",
+                method: PaymentMethod.CASH_ON_DELIVERY,
+                status: PaymentStatus.COMPLETED,
+                paidAt: now,
+                idempotencyKey: `PAY-ERP-${order.reference}`,
               },
-            });
-          } else if (order.deliveryCompanyId) {
-            await tx.delivery
-              .create({
-                data: {
-                  orderId: order.id,
-                  companyId: order.deliveryCompanyId,
-                  trackingNumber,
-                  status: DeliveryStatus.DELIVERED,
-                  deliveredAt,
-                  notes: `BL clôturé automatiquement suite livraison commande ${cleanOrderRef}`,
-                },
-              })
-              .catch(() => null);
-          }
+            })
+            .catch(() => null);
+        }
 
-          const slipItems = orderItems.map((it) => ({
-            variantId: it.variantId || undefined,
-            name: it.productName || "Article Royal",
-            sku: it.sku || "SKU",
-            quantity: Math.max(1, Number(it.quantity || 1)),
-          }));
+        const inflowCount = treasuryTransactions.filter(
+          (t) =>
+            t?.type === "INFLOW" &&
+            (t?.id === `tx-ord-${order.id}` ||
+              normalizeOrderRef(t?.orderReference) === cleanOrderRef),
+        ).length;
+        const reversalCount = treasuryTransactions.filter(
+          (t) =>
+            t?.type === "OUTFLOW" &&
+            (t?.id === `tx-rev-${order.id}` ||
+              normalizeOrderRef(t?.orderReference) === cleanOrderRef),
+        ).length;
 
-          const slipPayload = {
-            ...(existingSlip || {}),
-            id: existingSlip?.id || order.delivery?.id || `bl-${order.id}`,
-            trackingNumber,
+        if (inflowCount <= reversalCount && financials.totalTtc > 0) {
+          const resolved = await resolveTargetCashAccount(
+            tx,
+            treasuryAccounts,
+            nowIso,
+            genCfg?.address || "Royal Luxury Living",
+          );
+          treasuryAccounts = resolved.accounts;
+          const targetAccount = treasuryAccounts[resolved.targetIndex];
+          const primaryMethod = mapPaymentMethodToTreasury(
+            orderPayments[0]?.method,
+          );
+
+          const newTxRecord = {
+            id: `tx-ord-${order.id}`,
+            reference: `ENC-${cleanOrderRef}`,
             orderReference: cleanOrderRef,
+            invoiceNumber,
             customerName: coords.customerName,
             customerPhone: coords.customerPhone,
-            deliveryAddress: coords.customerAddress,
-            city: coords.customerState || coords.customerCity,
-            carrierType:
-              order.deliveryCompany || order.delivery?.company
-                ? "PARTNER_EXPRESS"
-                : existingSlip?.carrierType || "INTERNAL_FLEET",
-            carrierName:
-              order.delivery?.company?.name ||
-              order.deliveryCompany?.name ||
-              existingSlip?.carrierName ||
-              "Transporteur Royal",
-            status: "DELIVERED",
-            codAmountTnd: financials.totalTtc,
-            isCodCollected: true,
-            packageCount: Math.max(1, existingSlip?.packageCount || 1),
-            createdAt:
-              existingSlip?.createdAt ||
-              order.delivery?.createdAt?.toISOString?.() ||
-              nowIso,
-            estimatedDeliveryDate:
-              existingSlip?.estimatedDeliveryDate || nowIso.slice(0, 10),
-            deliveredAt: existingSlip?.deliveredAt || deliveredAtIso,
-            items:
-              slipItems.length > 0 ? slipItems : existingSlip?.items || [],
+            customerAddress: coords.customerAddress,
+            customerCity: coords.customerCity,
+            type: "INFLOW",
+            method: primaryMethod,
+            amount: financials.totalTtc,
+            label: `Encaissement ${invoiceNumber} — Commande ${cleanOrderRef} (${coords.customerName})`,
+            account: targetAccount.name,
+            accountCode: targetAccount.code,
+            operator: operatorName,
+            createdAt: nowIso,
           };
 
-          if (existingSlipIdx >= 0) {
-            deliverySlips[existingSlipIdx] = slipPayload;
-          } else {
-            deliverySlips = [slipPayload, ...deliverySlips];
-          }
+          treasuryTransactions = [newTxRecord, ...treasuryTransactions];
+          treasuryAccounts[resolved.targetIndex] = {
+            ...targetAccount,
+            currentBalanceTnd: roundTnd(
+              Number(targetAccount.currentBalanceTnd || 0) + financials.totalTtc,
+            ),
+            lastMovementAmountTnd: financials.totalTtc,
+            lastMovementDate: nowIso,
+          };
+
           await writeJsonSetting(
             tx,
-            "sys.deliverySlips",
-            deliverySlips,
+            "sys.treasuryTransactions",
+            treasuryTransactions,
             operatorName,
           );
-          resultSummary.deliveryTrackingNumber = trackingNumber;
+          await writeJsonSetting(
+            tx,
+            "sys.treasuryAccounts",
+            treasuryAccounts,
+            operatorName,
+          );
+          resultSummary.caisseCredited = true;
         }
+      }
+
+      // 5. Sync Bon de Livraison (Delivery + sys.deliverySlips) across lifecycle (PREPARING -> IN_TRANSIT -> DELIVERED)
+      const existingSlipIdx = deliverySlips.findIndex(
+        (s) =>
+          normalizeOrderRef(s?.orderReference) === cleanOrderRef ||
+          (order.delivery?.trackingNumber &&
+            s?.trackingNumber === order.delivery.trackingNumber) ||
+          (order.delivery?.id && s?.id === order.delivery.id),
+      );
+      const existingSlip =
+        existingSlipIdx >= 0 ? deliverySlips[existingSlipIdx] : null;
+
+      const hasDelivery =
+        order.fulfillmentType !== "SHOWROOM_PICKUP" &&
+        (Boolean(order.delivery) ||
+          Boolean(order.deliveryCompanyId) ||
+          Boolean(existingSlip));
+
+      if (hasDelivery) {
+        const trackingNumber =
+          order.delivery?.trackingNumber ||
+          existingSlip?.trackingNumber ||
+          (await allocateUniqueDeliveryTracking(tx, deliverySlips));
+
+        const isDeliveredStage = targetStatus === OrderStatus.DELIVERED;
+        const isTransitStage = new Set<string>([
+          OrderStatus.SHIPPED,
+          OrderStatus.OUT_FOR_DELIVERY,
+        ]).has(targetStatus);
+
+        const dbDeliveryStatus = isDeliveredStage
+          ? DeliveryStatus.DELIVERED
+          : isTransitStage
+            ? DeliveryStatus.IN_TRANSIT
+            : DeliveryStatus.ASSIGNED;
+
+        const slipUiStatus = isDeliveredStage
+          ? "DELIVERED"
+          : isTransitStage
+            ? "IN_TRANSIT"
+            : "PREPARING";
+
+        const deliveredAt = isDeliveredStage
+          ? order.delivery?.deliveredAt || now
+          : null;
+        const deliveredAtIso = deliveredAt ? deliveredAt.toISOString() : null;
+
+        if (order.delivery) {
+          await tx.delivery.update({
+            where: { id: order.delivery.id },
+            data: {
+              status: dbDeliveryStatus,
+              ...(isDeliveredStage ? { deliveredAt } : {}),
+              trackingNumber,
+            },
+          });
+        } else if (order.deliveryCompanyId) {
+          await tx.delivery
+            .create({
+              data: {
+                orderId: order.id,
+                companyId: order.deliveryCompanyId,
+                trackingNumber,
+                status: dbDeliveryStatus,
+                ...(isDeliveredStage ? { deliveredAt } : {}),
+                notes: `BL synchronisé automatiquement (${cleanOrderRef})`,
+              },
+            })
+            .catch(() => null);
+        }
+
+        const slipItems = orderItems.map((it) => ({
+          variantId: it.variantId || undefined,
+          name: it.productName || "Article Royal",
+          sku: it.sku || "SKU",
+          quantity: Math.max(1, Number(it.quantity || 1)),
+        }));
+
+        const slipPayload = {
+          ...(existingSlip || {}),
+          id: existingSlip?.id || order.delivery?.id || `bl-${order.id}`,
+          trackingNumber,
+          orderReference: cleanOrderRef,
+          customerName: coords.customerName,
+          customerPhone: coords.customerPhone,
+          deliveryAddress: coords.customerAddress,
+          city: coords.customerState || coords.customerCity,
+          carrierType:
+            order.deliveryCompany || order.delivery?.company
+              ? "PARTNER_EXPRESS"
+              : existingSlip?.carrierType || "INTERNAL_FLEET",
+          carrierName:
+            order.delivery?.company?.name ||
+            order.deliveryCompany?.name ||
+            existingSlip?.carrierName ||
+            "Transporteur Royal",
+          status: slipUiStatus,
+          codAmountTnd: financials.totalTtc,
+          isCodCollected: isPaidNow,
+          packageCount: Math.max(1, existingSlip?.packageCount || 1),
+          createdAt:
+            existingSlip?.createdAt ||
+            order.delivery?.createdAt?.toISOString?.() ||
+            nowIso,
+          estimatedDeliveryDate:
+            existingSlip?.estimatedDeliveryDate || nowIso.slice(0, 10),
+          deliveredAt: existingSlip?.deliveredAt || deliveredAtIso,
+          items:
+            slipItems.length > 0 ? slipItems : existingSlip?.items || [],
+        };
+
+        if (existingSlipIdx >= 0) {
+          deliverySlips[existingSlipIdx] = slipPayload;
+        } else {
+          deliverySlips = [slipPayload, ...deliverySlips];
+        }
+        await writeJsonSetting(
+          tx,
+          "sys.deliverySlips",
+          deliverySlips,
+          operatorName,
+        );
+        resultSummary.deliveryTrackingNumber = trackingNumber;
       }
 
       return resultSummary;

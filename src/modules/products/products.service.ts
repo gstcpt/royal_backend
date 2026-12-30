@@ -828,9 +828,10 @@ export class ProductsService {
           )
         : 0;
 
+    const { basePrice: _bp, supplierId: _sid, supplier: _sup, ...safeProduct } = product as any;
     return {
-      ...product,
-      variants: (product.variants || []).map((v: any) => ({
+      ...safeProduct,
+      variants: (product.variants || []).map(({ purchasePrice: _pp, ...v }: any) => ({
         ...v,
         imageUrl: v.imageUrl || null,
         stockQuantity: Array.isArray(v.stock)
@@ -846,7 +847,6 @@ export class ProductsService {
             ? Number(v.sellingPrice)
             : null,
       })),
-      basePrice: Number(product.basePrice),
       sellingPrice: Number(product.sellingPrice),
       discountPrice: product.discountPrice ? Number(product.discountPrice) : null,
       taxRate: Number(product.taxRate),

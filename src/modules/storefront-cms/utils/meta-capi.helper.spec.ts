@@ -113,6 +113,7 @@ describe('Meta CAPI Helper (Data Quality, Deduplication, Real Confirmed Sales)',
                 metaCapiAccessToken: 'EAATOKEN',
                 canonicalBaseUrl: 'https://royalelectro.tn',
                 trackPurchase: true,
+                metaPurchaseTrigger: 'ON_CONFIRMED',
               }),
             };
           }
@@ -184,6 +185,7 @@ describe('Meta CAPI Helper (Data Quality, Deduplication, Real Confirmed Sales)',
                 metaCapiAccessToken: 'EAATOKEN',
                 canonicalBaseUrl: 'https://royalelectro.tn',
                 trackPurchase: true,
+                metaPurchaseTrigger: 'ON_CONFIRMED',
               }),
             };
           }

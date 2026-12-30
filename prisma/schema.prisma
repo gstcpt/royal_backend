@@ -531,6 +531,8 @@ model Product {
   @@index([status, publishedAt])
   @@index([isFeatured])
   @@index([deletedAt])
+  @@index([isDeleted, status])
+  @@index([isDeleted, brandId, supplierId])
   @@map("products")
 }
 
@@ -762,6 +764,7 @@ model StockMovement {
 
   @@index([stockId])
   @@index([referenceType, referenceId])
+  @@index([createdAt, type, referenceId])
   @@map("stock_movements")
 }
 
@@ -887,6 +890,7 @@ model CashRegisterSession {
   register  CashRegister   @relation(fields: [registerId], references: [id])
   movements CashMovement[]
 
+  @@index([registerId, closedAt])
   @@map("cash_register_sessions")
 }
 
@@ -1055,6 +1059,9 @@ model Order {
   @@index([createdAt])
   @@index([deliveryCompanyId])
   @@index([pickupShowroomId])
+  @@index([isDeleted, channel, createdAt])
+  @@index([guestEmail])
+  @@index([guestPhone])
   @@map("orders")
 }
 

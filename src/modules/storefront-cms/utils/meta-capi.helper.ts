@@ -79,6 +79,8 @@ export function sanitizePublicMarketingPixelsConfig(raw: Record<string, any> | n
     ...src,
     facebookDomainVerification: safeVerification,
     metaCapiEnabled: metaCapiConfigured,
+    metaPurchaseTrigger:
+      src.metaPurchaseTrigger === 'ON_CONFIRMED' ? 'ON_CONFIRMED' : 'ON_ORDER_SUBMIT',
   };
 }
 
@@ -669,7 +671,7 @@ export async function dispatchOrderStageMetaEvent(
 
     if (stage === 'PENDING') {
       await sendSingleStage('PENDING');
-      if (pixCfg?.metaPurchaseTrigger === 'ON_ORDER_SUBMIT') {
+      if (pixCfg?.metaPurchaseTrigger !== 'ON_CONFIRMED') {
         const purchaseRes = await dispatchConfirmedOrderMetaPurchaseUnlocked(prisma, orderId, true);
         if (purchaseRes) return purchaseRes;
       }

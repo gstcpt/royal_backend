@@ -54,7 +54,7 @@ export class DeliveriesController {
   @ApiBearerAuth('JWT-auth')
   @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
   @Get('settings')
-  @Permissions('settings.read|deliveries.read')
+  @Permissions('settings.read|deliveries.read|delivery_companies.read')
   @ApiOperation({ summary: 'Lire la configuration système livraison, distances personnalisées et transferts' })
   getSettings() {
     return this.deliveriesService.getDeliverySettings();
@@ -63,7 +63,7 @@ export class DeliveriesController {
   @ApiBearerAuth('JWT-auth')
   @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
   @Put('settings')
-  @Permissions('settings.update|deliveries.manage')
+  @Permissions('settings.update|deliveries.manage|deliveries.update|delivery_companies.update')
   @ApiOperation({ summary: 'Mettre à jour la configuration système livraison, distances et transferts' })
   updateSettings(@Body() body: any) {
     return this.deliveriesService.updateDeliverySettings(body || {});

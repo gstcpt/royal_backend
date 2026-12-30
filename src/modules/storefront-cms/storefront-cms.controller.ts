@@ -234,6 +234,14 @@ export class StorefrontCmsController {
     });
   }
 
+  @Get('badge-counts')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({ summary: 'Compteurs légers topbar (commandes en attente et alertes stock bas)' })
+  getBadgeCounts(@Query('threshold') threshold?: string) {
+    return this.service.getBadgeCounts(threshold ? Number(threshold) : 10);
+  }
+
   @Get('dashboard-kpis')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
@@ -1127,10 +1135,58 @@ export class StorefrontCmsController {
     return this.service.registerStockAlert(body || {});
   }
 
+  @Get('root/vps-backup')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RootOnlyGuard)
+  @ApiOperation({ summary: 'Télécharger une sauvegarde complète du VPS (Base SQL + Uploads + Site Web en .rar / .zip)' })
+  async downloadRootVpsBackup(@Res() res: Response) {
+    const archive = await this.service.generateRootVpsBackupArchive();
+    res.setHeader(
+      'Content-Type',
+      archive.format === 'rar' ? 'application/vnd.rar' : 'application/zip',
+    );
+    res.setHeader('Content-Disposition', `attachment; filename="${archive.fileName}"`);
+    res.setHeader('X-Archive-Format', archive.format);
+    res.setHeader('Cache-Control', 'no-store');
+    res.download(archive.filePath, archive.fileName, () => {
+      try {
+        archive.cleanup();
+      } catch {
+        // ignore cleanup error
+      }
+    });
+  }
+
   @Get('stock-alerts')
   @ApiOperation({ summary: 'Lister les demandes d’alerte retour en stock' })
   getStockAlerts() {
     return this.service.getStockAlerts();
+  }
+
+  @Get('erp/invoices')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
+  @Permissions('orders:read')
+  @ApiOperation({ summary: 'Lister les factures réelles depuis PostgreSQL (hors commandes supprimées)' })
+  getErpInvoices() {
+    return this.service.getErpInvoices();
+  }
+
+  @Patch('erp/invoices/:id/status')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard, PermissionsGuard)
+  @Permissions('orders:update')
+  @ApiOperation({ summary: 'Mettre à jour le statut d’une facture dans PostgreSQL' })
+  updateErpInvoiceStatus(
+    @Param('id') id: string,
+    @Body() body: { status: string },
+    @CurrentUser() user: any,
+  ) {
+    return this.service.updateErpInvoiceStatus(
+      id,
+      body?.status,
+      user?.email || 'admin',
+    );
   }
 
   @Post('stock-lifecycle/apply')

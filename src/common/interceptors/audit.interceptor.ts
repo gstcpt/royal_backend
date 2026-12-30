@@ -24,13 +24,29 @@ export class AuditInterceptor implements NestInterceptor {
       return next.handle();
     }
 
-    // Ignore audit-logs own endpoint to avoid loops
-    if (originalUrl?.includes('/audit-logs')) {
+    const cleanUrl = (originalUrl || '').split('?')[0];
+
+    // Exclude audit-logs, public telemetry/tracking, fee/quote calculators & health probes
+    if (
+      cleanUrl.includes('/audit-logs') ||
+      cleanUrl.includes('/telemetry') ||
+      cleanUrl.includes('/calculate-quote') ||
+      cleanUrl.includes('/calculate-fee') ||
+      cleanUrl.includes('/orders/track') ||
+      cleanUrl.includes('/public-') ||
+      cleanUrl.includes('/health') ||
+      cleanUrl.includes('/auth/refresh')
+    ) {
       return next.handle();
     }
 
     const user = (req as any).user;
     const actorId = user?.id || user?.sub || null;
+
+    // Skip anonymous HTTP writes (except login attempts) so storefront noise never floods audit_logs
+    if (!actorId && !cleanUrl.includes('/auth/login')) {
+      return next.handle();
+    }
     const actorEmail = user?.email || (actorId ? `user_${actorId}` : 'ANONYMOUS');
     const actorName =
       user?.firstName && user?.lastName
@@ -55,7 +71,6 @@ export class AuditInterceptor implements NestInterceptor {
     if (originalUrl.includes('refresh')) action = 'REFRESH_TOKEN';
 
     // Extract resource type and ID from URL (e.g. /api/v1/categories/cmwdb... -> CATEGORY, cmwdb...)
-    const cleanUrl = originalUrl.split('?')[0];
     const segments = cleanUrl.split('/').filter(Boolean);
     const v1Idx = segments.findIndex((s: string) => s === 'v1');
     const apiIdx = segments.findIndex((s: string) => s === 'api');

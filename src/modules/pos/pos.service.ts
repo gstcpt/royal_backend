@@ -734,7 +734,6 @@ export class PosService {
       }
 
       const taxAmount = taxTotals.taxAmount;
-      const subtotalHT = taxTotals.subtotalHT;
 
       const order = await tx.order.create({
         data: {
@@ -758,7 +757,7 @@ export class PosService {
           } as any,
           status: mappedStatus,
           channel: OrderChannel.POS,
-          subtotalAmount: subtotalHT,
+          subtotalAmount: totalGross,
           discountAmount: totalDiscount,
           taxAmount,
           shippingAmount: new Decimal(0),

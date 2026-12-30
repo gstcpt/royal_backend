@@ -1448,6 +1448,12 @@ export class OrdersService {
         where: { id: { in: uniqueIds } },
         data: { isDeleted: true },
       });
+      for (const id of uniqueIds) {
+        await syncOrderErpDocuments(this.prisma, id, {
+          newStatus: OrderStatus.CANCELLED,
+          operatorName: changedBy,
+        }).catch(() => null);
+      }
       return {
         updated: res.count,
         skipped: uniqueIds.length - res.count,

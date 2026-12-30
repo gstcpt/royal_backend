@@ -74,7 +74,7 @@ describe('PosService.checkout', () => {
     expect(tx.order.create).toHaveBeenCalledTimes(1);
     const orderData = tx.order.create.mock.calls[0][0].data;
     expect(Number(orderData.discountAmount)).toBe(0);
-    expect(Number(orderData.subtotalAmount)).toBeCloseTo(84.0336, 4);
+    expect(Number(orderData.subtotalAmount)).toBe(100);
     expect(Number(orderData.taxAmount)).toBeCloseTo(15.9664, 4);
     expect(Number(orderData.totalAmount)).toBe(100);
     expect(result.totals.vatAmount).toBeCloseTo(15.9664, 4);

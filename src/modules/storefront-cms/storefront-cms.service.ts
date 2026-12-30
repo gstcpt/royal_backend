@@ -18,6 +18,11 @@ import { storeMediaAsset } from "./utils/media-storage.helper";
 import { buildDocumentPdfBuffer } from "./utils/pdf-smtp.helper";
 import { syncOrderErpDocuments } from "../orders/order-erp-cascade.helper";
 import {
+  getErpInvoicesFromPrisma,
+  updateErpInvoiceStatusInPrisma,
+} from "./utils/erp-invoices.helper";
+import { createFullVpsBackupArchive } from "./utils/vps-backup.helper";
+import {
   dispatchConfirmedOrderMetaPurchase,
   dispatchOrderStageMetaEvent,
   isLikelyMetaAccessToken,
@@ -609,6 +614,8 @@ export class StorefrontCmsService {
             in: [
               "shipping.free_threshold",
               "shipping.standard_fee",
+              "shipping.global_free",
+              "sys.deliverySettings",
               "branding.app_name",
               "branding.app_logo_url",
               "branding.favicon_url",
@@ -804,10 +811,17 @@ export class StorefrontCmsService {
       ? identity.showrooms
       : [];
 
+    const deliverySettings = this.parseJsonSetting<Record<string, any>>(
+      map.get("sys.deliverySettings"),
+      {},
+    );
     const payload = {
       appName: identity.appName || "Royal",
       logoUrl: identity.logoUrl || "/images/royal-logo.jpg",
       faviconUrl: identity.faviconUrl || "/icon.png",
+      globalFreeDelivery:
+        Boolean(deliverySettings?.globalFreeDelivery) ||
+        map.get("shipping.global_free") === "true",
       freeShippingThreshold: Number(map.get("shipping.free_threshold") ?? 150),
       standardShippingFee: Number(map.get("shipping.standard_fee") ?? 8),
       vatStandard: Number(generalSettings?.vatStandard ?? 19),
@@ -1096,6 +1110,22 @@ export class StorefrontCmsService {
       data: { newsletterSub: true },
     });
     return { subscribed: true, email: subscriber.email };
+  }
+
+  async getBadgeCounts(threshold = 10) {
+    const safeThreshold = Math.max(1, Math.min(1000, Number(threshold || 10)));
+    const [pendingOrders, lowStockCount] = await Promise.all([
+      this.prisma.order.count({
+        where: { isDeleted: false, status: "PENDING" },
+      }),
+      this.prisma.stock.count({
+        where: {
+          physicalQty: { lt: safeThreshold },
+          variant: { product: { status: "ACTIVE", deletedAt: null } },
+        },
+      }),
+    ]);
+    return { pendingOrders, lowStockCount };
   }
 
   async getDashboardKpis() {
@@ -5923,7 +5953,7 @@ export class StorefrontCmsService {
         openSessions,
         movementsCount,
         paymentsAgg,
-        cashMovementsAll,
+        cashMovementGroups,
         recentMovements,
         recentPayments,
         txSys,
@@ -5934,10 +5964,11 @@ export class StorefrontCmsService {
         this.prisma.cashMovement.count(),
         this.prisma.payment.aggregate({
           _sum: { amount: true },
-          where: { status: "COMPLETED" },
+          where: { status: "COMPLETED", order: { isDeleted: false } },
         }),
-        this.prisma.cashMovement.findMany({
-          select: { type: true, amount: true },
+        this.prisma.cashMovement.groupBy({
+          by: ["type"],
+          _sum: { amount: true },
         }),
         this.prisma.cashMovement.findMany({
           take: 10,
@@ -5952,6 +5983,7 @@ export class StorefrontCmsService {
         }),
         this.prisma.payment.findMany({
           take: 10,
+          where: { order: { isDeleted: false } },
           orderBy: { createdAt: "desc" },
           select: {
             id: true,
@@ -5969,15 +6001,15 @@ export class StorefrontCmsService {
           .catch(() => []),
       ]);
 
-      const dbCashInflow = cashMovementsAll
+      const dbCashInflow = cashMovementGroups
         .filter((m) => ["OPENING", "SALE", "DEPOSIT"].includes(m.type))
-        .reduce((s, m) => s + Number(m.amount || 0), 0);
-      const dbCashOutflow = cashMovementsAll
+        .reduce((s, m) => s + Number(m._sum?.amount || 0), 0);
+      const dbCashOutflow = cashMovementGroups
         .filter((m) => ["REFUND", "EXPENSE", "WITHDRAWAL"].includes(m.type))
-        .reduce((s, m) => s + Number(m.amount || 0), 0);
-      const dbPosSales = cashMovementsAll
+        .reduce((s, m) => s + Number(m._sum?.amount || 0), 0);
+      const dbPosSales = cashMovementGroups
         .filter((m) => m.type === "SALE")
-        .reduce((s, m) => s + Number(m.amount || 0), 0);
+        .reduce((s, m) => s + Number(m._sum?.amount || 0), 0);
 
       const sysTxCount = txSys.length;
       const sysInflow = txSys
@@ -7822,21 +7854,10 @@ export class StorefrontCmsService {
       return {
         marketing: {
           smartUpsellBundles: { enabled: false, maxItems: 3, bundleDiscountPct: 5, title: "Complétez votre équipement" },
-          whatsappAlerts: { enabled: false, abandonedCartDelayMin: 30, backInStockEnabled: false, phonePrefix: "+216" },
-          liveSocialProof: { enabled: false, minViewers: 5, maxViewers: 18, showLowStockUrgency: true },
           installmentEstimator: { enabled: false, months: 3, minOrderTnd: 150, label: "Paiement en 3x sans frais" },
-          shoppableReels: { enabled: false, autoplayMuted: true },
-        },
-        erp: {
-          tiersCreditControl: { enabled: false, defaultCreditLimitTnd: 5000, blockOverLimit: false, b2bPriceTierEnabled: false },
-          supplierCump: { enabled: false, autoComputePmp: false, alertMarginBelowPct: 10 },
-          documentQrArchive: { enabled: false, embedVerificationQr: true, accountantZipExport: false },
-          lowStockReplenishment: { enabled: false, reorderPointDefault: 5, autoDraftPo: false },
         },
         seo: {
           programmaticJsonLd: { enabled: false, includeOffers: true, includeAggregateRating: true, includeBreadcrumbs: true },
-          feedSegmentation: { enabled: false, customLabelHighMarginPct: 25, utmSourceDefault: "royal_catalog" },
-          qrTicketReferral: { enabled: false, rewardAmountTnd: 15, validityDays: 30 },
         },
         ux: {
           miniCartDrawer: { enabled: true, freeShippingThresholdTnd: 499 },
@@ -8342,7 +8363,6 @@ export class StorefrontCmsService {
       "/account/orders",
       "/account/favorites",
       "/account/profile",
-      "/account/loyalty",
       "/account/coupons",
     ];
     const treasury = [
@@ -11356,5 +11376,23 @@ export class StorefrontCmsService {
       provider: "GROQ",
       models: models.length > 0 ? models : GROQ_PREFERRED_CHAT_MODELS,
     };
+  }
+
+  async getErpInvoices() {
+    return getErpInvoicesFromPrisma(this.prisma, (k) => this.getSysConfig(k));
+  }
+
+  async updateErpInvoiceStatus(id: string, status: string, operatorName = "admin") {
+    return updateErpInvoiceStatusInPrisma(
+      this.prisma,
+      (k) => this.getSysConfig(k),
+      id,
+      status,
+      operatorName,
+    );
+  }
+
+  async generateRootVpsBackupArchive() {
+    return createFullVpsBackupArchive(this.prisma);
   }
 }

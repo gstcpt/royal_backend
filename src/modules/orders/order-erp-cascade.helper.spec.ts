@@ -141,7 +141,7 @@ describe('syncOrderErpDocuments (Order -> Facture PAID + BS DISPATCHED + Caisse 
     customer: null,
   };
 
-  it('creates Paid Facture, Dispatched Bon de Sortie, Caisse inflow (once) without double-deducting stock on CONFIRMED', async () => {
+  it('creates UNPAID Facture, PACKED BS, PREPARING BL and 0 Caisse inflow on COD CONFIRMED, then settles PAID + Caisse on DELIVERED', async () => {
     const env = createMockPrisma(baseOrder);
     env.markOnlineSaleAlreadyDeducted();
 
@@ -150,9 +150,45 @@ describe('syncOrderErpDocuments (Order -> Facture PAID + BS DISPATCHED + Caisse 
       operatorName: 'root@royal.tn',
     });
 
-    // Idempotent second call must NOT duplicate documents or double-credit caisse
+    // Idempotent second call must NOT duplicate documents or credit caisse prematurely
     await syncOrderErpDocuments(env.tx, 'ord-1', {
       newStatus: OrderStatus.CONFIRMED,
+      operatorName: 'root@royal.tn',
+    });
+
+    const invoicesAtConfirmed = env.getSetting('sys.invoicesList');
+    const stockOutsAtConfirmed = env.getSetting('sys.stockOuts');
+    const slipsAtConfirmed = env.getSetting('sys.deliverySlips');
+
+    expect(invoicesAtConfirmed).toHaveLength(1);
+    expect(invoicesAtConfirmed[0]).toMatchObject({
+      orderReference: 'CMD-202612-0001',
+      customerName: 'Amine Ben Salah',
+      customerPhone: '+216 22 111 333',
+      status: 'UNPAID',
+      paidAt: null,
+      stockApplied: true,
+      totalTtc: 207,
+    });
+    expect(stockOutsAtConfirmed).toHaveLength(1);
+    expect(stockOutsAtConfirmed[0]).toMatchObject({
+      reference: 'BS-CMD-202612-0001',
+      status: 'PACKED',
+      stockApplied: true,
+    });
+    expect(slipsAtConfirmed).toHaveLength(1);
+    expect(slipsAtConfirmed[0]).toMatchObject({
+      trackingNumber: 'BL-2612-0001',
+      status: 'PREPARING',
+      isCodCollected: false,
+    });
+    expect(env.getPayments()[0].status).toBe(PaymentStatus.PENDING);
+    expect(env.getSetting('sys.treasuryTransactions')).toBeUndefined();
+
+    // Now transition to DELIVERED -> marks Facture PAID, Payment COMPLETED, Caisse inflow once, BS DISPATCHED, BL DELIVERED
+    env.setOrderStatus(OrderStatus.DELIVERED);
+    await syncOrderErpDocuments(env.tx, 'ord-1', {
+      newStatus: OrderStatus.DELIVERED,
       operatorName: 'root@royal.tn',
     });
 
@@ -160,27 +196,11 @@ describe('syncOrderErpDocuments (Order -> Facture PAID + BS DISPATCHED + Caisse 
     const stockOuts = env.getSetting('sys.stockOuts');
     const txs = env.getSetting('sys.treasuryTransactions');
     const accounts = env.getSetting('sys.treasuryAccounts');
+    const slips = env.getSetting('sys.deliverySlips');
 
-    expect(invoices).toHaveLength(1);
-    expect(invoices[0]).toMatchObject({
-      orderReference: 'CMD-202612-0001',
-      customerName: 'Amine Ben Salah',
-      customerPhone: '+216 22 111 333',
-      status: 'PAID',
-      stockApplied: true,
-      totalTtc: 207,
-    });
-
-    expect(stockOuts).toHaveLength(1);
-    expect(stockOuts[0]).toMatchObject({
-      reference: 'BS-CMD-202612-0001',
-      destinationReference: 'CMD-202612-0001',
-      destinationRecipient: 'Amine Ben Salah',
-      destinationPhone: '+216 22 111 333',
-      status: 'DISPATCHED',
-      stockApplied: true,
-    });
-
+    expect(invoices[0].status).toBe('PAID');
+    expect(invoices[0].paidAt).toBeTruthy();
+    expect(stockOuts[0].status).toBe('DISPATCHED');
     expect(txs).toHaveLength(1);
     expect(txs[0]).toMatchObject({
       type: 'INFLOW',
@@ -190,33 +210,35 @@ describe('syncOrderErpDocuments (Order -> Facture PAID + BS DISPATCHED + Caisse 
     });
     expect(accounts[0].currentBalanceTnd).toBe(207);
     expect(env.getPayments()[0].status).toBe(PaymentStatus.COMPLETED);
-    expect(env.getStockMovements()).toHaveLength(1); // No double deduction!
-    expect(env.getSetting('sys.deliverySlips')).toBeUndefined(); // BL not DELIVERED yet
-  });
-
-  it('marks Delivery & sys.deliverySlips DELIVERED with isCodCollected when order becomes DELIVERED', async () => {
-    const env = createMockPrisma(baseOrder);
-    env.markOnlineSaleAlreadyDeducted();
-
-    await syncOrderErpDocuments(env.tx, 'ord-1', { newStatus: OrderStatus.CONFIRMED });
-    env.setOrderStatus(OrderStatus.DELIVERED);
-    await syncOrderErpDocuments(env.tx, 'ord-1', { newStatus: OrderStatus.DELIVERED });
-
-    const slips = env.getSetting('sys.deliverySlips');
-    const accounts = env.getSetting('sys.treasuryAccounts');
-
     expect(env.getDelivery().status).toBe(DeliveryStatus.DELIVERED);
-    expect(slips).toHaveLength(1);
     expect(slips[0]).toMatchObject({
       trackingNumber: 'BL-2612-0001',
-      orderReference: 'CMD-202612-0001',
-      customerName: 'Amine Ben Salah',
-      customerPhone: '+216 22 111 333',
       status: 'DELIVERED',
       isCodCollected: true,
       codAmountTnd: 207,
     });
-    expect(accounts[0].currentBalanceTnd).toBe(207); // Still credited once!
+    expect(env.getStockMovements()).toHaveLength(1); // No double deduction!
+  });
+
+  it('credits Caisse & marks Facture PAID immediately on CONFIRMED for online CARD orders without double-crediting on DELIVERED', async () => {
+    const onlineOrder = {
+      ...baseOrder,
+      payments: [{ id: 'pay-card', method: 'CARD_ONLINE', status: PaymentStatus.PENDING }],
+    };
+    const env = createMockPrisma(onlineOrder);
+    env.markOnlineSaleAlreadyDeducted();
+
+    await syncOrderErpDocuments(env.tx, 'ord-1', { newStatus: OrderStatus.CONFIRMED });
+    expect(env.getSetting('sys.invoicesList')[0].status).toBe('PAID');
+    expect(env.getSetting('sys.treasuryTransactions')).toHaveLength(1);
+    expect(env.getSetting('sys.treasuryAccounts')[0].currentBalanceTnd).toBe(207);
+
+    env.setOrderStatus(OrderStatus.DELIVERED);
+    await syncOrderErpDocuments(env.tx, 'ord-1', { newStatus: OrderStatus.DELIVERED });
+
+    expect(env.getSetting('sys.treasuryTransactions')).toHaveLength(1);
+    expect(env.getSetting('sys.treasuryAccounts')[0].currentBalanceTnd).toBe(207);
+    expect(env.getDelivery().status).toBe(DeliveryStatus.DELIVERED);
   });
 
   it('does NOT create delivery slip for SHOWROOM_PICKUP orders when DELIVERED', async () => {

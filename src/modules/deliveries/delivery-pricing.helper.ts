@@ -19,6 +19,8 @@ export interface CustomDistanceOverride {
 
 export interface SystemDeliverySettings {
   defaultItemWeightKg: number;
+  globalFreeDelivery?: boolean;
+  freeShippingThresholdTnd?: number;
   applyFreeShippingThreshold: boolean;
   freeShippingMigrationApplied?: boolean;
   outOfRangeBehavior: "FALLBACK_FIXED" | "UNAVAILABLE";
@@ -129,6 +131,8 @@ export const DEFAULT_WEIGHT_BRACKETS: PricingBracket[] = [
 
 export const DEFAULT_DELIVERY_SETTINGS: SystemDeliverySettings = {
   defaultItemWeightKg: 1,
+  globalFreeDelivery: false,
+  freeShippingThresholdTnd: 150,
   applyFreeShippingThreshold: true,
   freeShippingMigrationApplied: true,
   outOfRangeBehavior: "FALLBACK_FIXED",

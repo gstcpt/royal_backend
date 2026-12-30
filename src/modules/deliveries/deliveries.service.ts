@@ -42,17 +42,39 @@ export class DeliveriesService implements OnModuleInit {
   }
 
   async getDeliverySettings(): Promise<SystemDeliverySettings> {
-    return loadDeliverySettings(this.prisma);
+    const [settings, thrRow, globalRow] = await Promise.all([
+      loadDeliverySettings(this.prisma),
+      this.prisma.settings.findUnique({ where: { key: 'shipping.free_threshold' } }),
+      this.prisma.settings.findUnique({ where: { key: 'shipping.global_free' } }),
+    ]);
+    return {
+      ...settings,
+      globalFreeDelivery:
+        settings.globalFreeDelivery !== undefined
+          ? Boolean(settings.globalFreeDelivery)
+          : globalRow?.value === 'true',
+      freeShippingThresholdTnd: Number(thrRow?.value ?? settings.freeShippingThresholdTnd ?? 150),
+    };
   }
 
   async updateDeliverySettings(payload: Partial<SystemDeliverySettings>) {
-    const current = await loadDeliverySettings(this.prisma);
+    const current = await this.getDeliverySettings();
+    const nextThreshold =
+      payload.freeShippingThresholdTnd !== undefined && Number.isFinite(Number(payload.freeShippingThresholdTnd))
+        ? Math.max(0, Number(payload.freeShippingThresholdTnd))
+        : Number(current.freeShippingThresholdTnd ?? 150);
+
     const next: SystemDeliverySettings = {
       ...current,
       defaultItemWeightKg:
         payload.defaultItemWeightKg !== undefined
           ? Math.max(0.05, Number(payload.defaultItemWeightKg))
           : current.defaultItemWeightKg,
+      globalFreeDelivery:
+        payload.globalFreeDelivery !== undefined
+          ? Boolean(payload.globalFreeDelivery)
+          : Boolean(current.globalFreeDelivery),
+      freeShippingThresholdTnd: nextThreshold,
       applyFreeShippingThreshold:
         payload.applyFreeShippingThreshold !== undefined
           ? Boolean(payload.applyFreeShippingThreshold)
@@ -90,6 +112,16 @@ export class DeliveriesService implements OnModuleInit {
       where: { key: 'sys.deliverySettings' },
       update: { value: JSON.stringify(next), group: 'system' },
       create: { key: 'sys.deliverySettings', value: JSON.stringify(next), group: 'system' },
+    });
+    await this.prisma.settings.upsert({
+      where: { key: 'shipping.free_threshold' },
+      update: { value: String(nextThreshold), group: 'shipping' },
+      create: { key: 'shipping.free_threshold', value: String(nextThreshold), group: 'shipping' },
+    });
+    await this.prisma.settings.upsert({
+      where: { key: 'shipping.global_free' },
+      update: { value: String(Boolean(next.globalFreeDelivery)), group: 'shipping' },
+      create: { key: 'shipping.global_free', value: String(Boolean(next.globalFreeDelivery)), group: 'shipping' },
     });
     return next;
   }
@@ -336,22 +368,25 @@ export class DeliveriesService implements OnModuleInit {
     const destCountry = (dto.destinationCountry || 'TN').trim().toUpperCase();
     const destState = (dto.destinationState || 'Tunis').trim();
 
+    const isGlobalFree = Boolean(settings.globalFreeDelivery);
     let thresholdReached = false;
-    if (settings.applyFreeShippingThreshold && dto.subtotalTnd !== undefined) {
+    if (!isGlobalFree && settings.applyFreeShippingThreshold && dto.subtotalTnd !== undefined) {
       const thrSetting = await this.prisma.settings.findUnique({
         where: { key: 'shipping.free_threshold' },
       });
-      const thr = Number(thrSetting?.value ?? 150);
+      const thr = Number(thrSetting?.value ?? settings.freeShippingThresholdTnd ?? 150);
       if (Number(dto.subtotalTnd) >= thr && Number(dto.subtotalTnd) > 0) {
         thresholdReached = true;
       }
     }
-    const freeShippingActive = Boolean(dto.freeShippingCoupon) || thresholdReached;
-    const freeShippingReason = dto.freeShippingCoupon
-      ? 'COUPON'
-      : thresholdReached
-        ? 'THRESHOLD'
-        : null;
+    const freeShippingActive = isGlobalFree || Boolean(dto.freeShippingCoupon) || thresholdReached;
+    const freeShippingReason = isGlobalFree
+      ? 'GLOBAL_FREE'
+      : dto.freeShippingCoupon
+        ? 'COUPON'
+        : thresholdReached
+          ? 'THRESHOLD'
+          : null;
 
     const companies = await this.prisma.deliveryCompany.findMany({
       where: dto.includeInactive ? {} : { isActive: true },
@@ -423,9 +458,11 @@ export class DeliveriesService implements OnModuleInit {
         distanceKm,
         totalWeightKg,
         matchedBracketLabel: freeShippingActive
-          ? dto.freeShippingCoupon
-            ? 'Livraison offerte (Code promo)'
-            : 'Livraison gratuite (seuil atteint)'
+          ? isGlobalFree
+            ? 'Livraison gratuite activée'
+            : dto.freeShippingCoupon
+              ? 'Livraison offerte (Code promo)'
+              : 'Livraison gratuite (seuil atteint)'
           : matchedLabel,
         usedFallback,
         available: finalFee !== null,
@@ -546,6 +583,9 @@ export class DeliveriesService implements OnModuleInit {
 
   async listDbDeliveries() {
     return this.prisma.delivery.findMany({
+      where: {
+        order: { isDeleted: false },
+      },
       include: {
         company: { select: { id: true, name: true, code: true, defaultMethod: true } },
         order: {
