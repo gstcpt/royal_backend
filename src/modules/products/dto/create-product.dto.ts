@@ -175,6 +175,11 @@ export class CreateProductDto {
   @IsOptional()
   status?: ProductStatus = ProductStatus.ACTIVE;
 
+  @ApiPropertyOptional({ default: false, description: 'Livraison gratuite offerte sur cet article' })
+  @IsBoolean()
+  @IsOptional()
+  freeDelivery?: boolean = false;
+
   @ApiPropertyOptional({ default: false })
   @IsBoolean()
   @IsOptional()

@@ -153,6 +153,7 @@ export class ProductsService {
         status: p.status,
         isFeatured: p.isFeatured,
         isComparable: p.isComparable,
+        freeDelivery: Boolean((p as any).freeDelivery),
         dimensionsJson: p.dimensionsJson,
         metaTitle: p.metaTitle,
         metaDesc: p.metaDesc,
@@ -485,6 +486,7 @@ export class ProductsService {
         discountPercent,
         discountPercentage: discountPercent,
         isFeatured: p.isFeatured,
+        freeDelivery: Boolean((p as any).freeDelivery),
         isNewArrival: ageDays <= 30,
         rating: ratingAvg,
         dimensionsJson: p.dimensionsJson,
@@ -849,6 +851,7 @@ export class ProductsService {
       })),
       sellingPrice: Number(product.sellingPrice),
       discountPrice: product.discountPrice ? Number(product.discountPrice) : null,
+      freeDelivery: Boolean((product as any).freeDelivery),
       taxRate: Number(product.taxRate),
       weight: product.weight ? Number(product.weight) : null,
       rating: ratingAvg,
@@ -932,6 +935,7 @@ export class ProductsService {
       basePrice: Number(product.basePrice),
       sellingPrice: Number(product.sellingPrice),
       discountPrice: product.discountPrice ? Number(product.discountPrice) : null,
+      freeDelivery: Boolean((product as any).freeDelivery),
       taxRate: Number(product.taxRate),
       weight: product.weight ? Number(product.weight) : null,
     };
@@ -985,6 +989,7 @@ export class ProductsService {
           status: createProductDto.status ?? ProductStatus.ACTIVE,
           isFeatured: createProductDto.isFeatured ?? false,
           isComparable: createProductDto.isComparable ?? true,
+          freeDelivery: Boolean(createProductDto.freeDelivery ?? false),
           metaTitle: createProductDto.metaTitle || null,
           metaDesc: createProductDto.metaDesc || null,
           metaKeywords: createProductDto.metaKeywords || null,
@@ -1195,6 +1200,10 @@ export class ProductsService {
             : undefined,
         isFeatured: updateProductDto.isFeatured,
         isComparable: updateProductDto.isComparable,
+        freeDelivery:
+          updateProductDto.freeDelivery !== undefined
+            ? Boolean(updateProductDto.freeDelivery)
+            : undefined,
         isUpdated: true,
       },
     });

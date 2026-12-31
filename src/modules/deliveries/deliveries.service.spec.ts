@@ -80,4 +80,57 @@ describe("DeliveriesService active company minimum", () => {
     expect(updated.defaultMethod).toBe("FIXED");
     expect(updated.fixedPrice).toBe(8);
   });
+
+  it("returns 0 TND quote when all ordered items have per-article freeDelivery enabled", async () => {
+    (prisma as any).settings = {
+      findUnique: jest.fn().mockResolvedValue(null),
+      findMany: jest.fn().mockResolvedValue([]),
+    };
+    (prisma as any).deliveryCompany.findMany = jest.fn().mockResolvedValue([
+      {
+        id: "royal-id",
+        code: "ROYAL-EXPRESS",
+        name: "Royal Express",
+        isActive: true,
+        defaultMethod: "FIXED",
+        fixedPrice: 8,
+        originCountry: "TN",
+        originState: "Tunis",
+        estimatedDays: "24-48h",
+        pricingMethods: [],
+      },
+    ]);
+    (prisma as any).productVariant = {
+      findMany: jest
+        .fn()
+        .mockResolvedValueOnce([{ id: "var-free", product: { weight: 1 } }])
+        .mockResolvedValueOnce([{ id: "var-free", product: { freeDelivery: true } }]),
+    };
+
+    const quoteFree = await service.calculateDeliveryQuotes({
+      destinationCountry: "TN",
+      destinationState: "Tunis",
+      items: [{ variantId: "var-free", quantity: 1 }],
+      subtotalTnd: 95,
+    });
+
+    expect(quoteFree.freeShippingActive).toBe(true);
+    expect(quoteFree.freeShippingReason).toBe("PRODUCT_FREE");
+    expect(quoteFree.quotes[0].feeTnd).toBe(0);
+
+    (prisma as any).productVariant.findMany = jest
+      .fn()
+      .mockResolvedValueOnce([{ id: "var-paid", product: { weight: 1 } }])
+      .mockResolvedValueOnce([{ id: "var-paid", product: { freeDelivery: false } }]);
+
+    const quotePaid = await service.calculateDeliveryQuotes({
+      destinationCountry: "TN",
+      destinationState: "Tunis",
+      items: [{ variantId: "var-paid", quantity: 1 }],
+      subtotalTnd: 95,
+    });
+
+    expect(quotePaid.freeShippingActive).toBe(false);
+    expect(quotePaid.quotes[0].feeTnd).toBe(8);
+  });
 });

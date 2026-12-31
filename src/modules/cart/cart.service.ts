@@ -173,6 +173,7 @@ export class CartService {
         availableVariants,
         unitPrice,
         taxRate: Number(product?.taxRate ?? 0.19),
+        freeDelivery: Boolean((product as any)?.freeDelivery),
         quantity: item.quantity,
         lineTotal,
         availableQty,
@@ -182,17 +183,25 @@ export class CartService {
 
     const subtotalNum = subtotal.toNumber();
     const shipSettings = await this.prisma.settings.findMany({
-      where: { key: { in: ['shipping.free_threshold', 'shipping.standard_fee'] } },
+      where: {
+        key: { in: ['shipping.free_threshold', 'shipping.standard_fee', 'shipping.global_free'] },
+      },
     });
-    const shipMap = new Map(shipSettings.map((s) => [s.key, Number(s.value)]));
-    const shippingThreshold = shipMap.get('shipping.free_threshold') ?? 499.0;
-    const standardShipping = shipMap.get('shipping.standard_fee') ?? 8.0;
-    const shippingAmount = resolveShippingPrice({
-      subtotal: subtotalNum,
-      freeShippingThreshold: shippingThreshold,
-      standardShippingFee: standardShipping,
-      freeShippingCoupon: false,
-    });
+    const shipMap = new Map(shipSettings.map((s) => [s.key, s.value]));
+    const isGlobalFree = String(shipMap.get('shipping.global_free') || '').toLowerCase() === 'true';
+    const allItemsFreeDelivery =
+      formattedItems.length > 0 && formattedItems.every((it) => Boolean(it.freeDelivery));
+    const shippingThreshold = Number(shipMap.get('shipping.free_threshold') ?? 499.0);
+    const standardShipping = Number(shipMap.get('shipping.standard_fee') ?? 8.0);
+    const shippingAmount =
+      isGlobalFree || allItemsFreeDelivery
+        ? 0
+        : resolveShippingPrice({
+            subtotal: subtotalNum,
+            freeShippingThreshold: shippingThreshold,
+            standardShippingFee: standardShipping,
+            freeShippingCoupon: false,
+          });
     const taxAmount = calculateTaxInclusiveTotals(
       formattedItems.map((item) => ({
         amountTtc: item.lineTotal,
@@ -212,7 +221,8 @@ export class CartService {
       shippingAmount,
       taxAmount,
       totalAmount,
-      isFreeShippingEligible: subtotalNum >= shippingThreshold,
+      allItemsFreeDelivery,
+      isFreeShippingEligible: isGlobalFree || allItemsFreeDelivery || subtotalNum >= shippingThreshold,
       freeShippingThreshold: shippingThreshold,
     };
   }

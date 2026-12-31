@@ -358,6 +358,51 @@ export class DeliveriesService implements OnModuleInit {
     return Number(total.toFixed(3));
   }
 
+  async areAllCartItemsFreeDelivery(
+    items: Array<{ variantId?: string; productId?: string }>,
+  ): Promise<boolean> {
+    if (!items || items.length === 0) return false;
+    const variantIds = Array.from(
+      new Set(items.map((i) => String(i.variantId || '').trim()).filter(Boolean)),
+    );
+    const productIds = Array.from(
+      new Set(items.map((i) => String(i.productId || '').trim()).filter(Boolean)),
+    );
+    if (variantIds.length === 0 && productIds.length === 0) return false;
+
+    const [variants, products] = await Promise.all([
+      variantIds.length > 0 && this.prisma.productVariant?.findMany
+        ? this.prisma.productVariant.findMany({
+            where: { id: { in: variantIds } },
+            select: { id: true, product: { select: { freeDelivery: true } } },
+          })
+        : Promise.resolve([]),
+      productIds.length > 0 && this.prisma.product?.findMany
+        ? this.prisma.product.findMany({
+            where: { id: { in: productIds } },
+            select: { id: true, freeDelivery: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const variantFreeMap = new Map<string, boolean>(
+      (variants || []).map((v: any) => [v.id, Boolean(v.product?.freeDelivery)]),
+    );
+    const productFreeMap = new Map<string, boolean>(
+      (products || []).map((p: any) => [p.id, Boolean(p.freeDelivery)]),
+    );
+
+    return items.every((item) => {
+      if (item.variantId && variantFreeMap.has(item.variantId)) {
+        return variantFreeMap.get(item.variantId) === true;
+      }
+      if (item.productId && productFreeMap.has(item.productId)) {
+        return productFreeMap.get(item.productId) === true;
+      }
+      return false;
+    });
+  }
+
   async calculateDeliveryQuotes(dto: CalculateDeliveryQuoteDto) {
     const settings = await loadDeliverySettings(this.prisma);
     const totalWeightKg =
@@ -369,8 +414,12 @@ export class DeliveriesService implements OnModuleInit {
     const destState = (dto.destinationState || 'Tunis').trim();
 
     const isGlobalFree = Boolean(settings.globalFreeDelivery);
+    const allItemsProductFree =
+      !isGlobalFree && !dto.freeShippingCoupon
+        ? await this.areAllCartItemsFreeDelivery(dto.items || [])
+        : false;
     let thresholdReached = false;
-    if (!isGlobalFree && settings.applyFreeShippingThreshold && dto.subtotalTnd !== undefined) {
+    if (!isGlobalFree && !allItemsProductFree && settings.applyFreeShippingThreshold && dto.subtotalTnd !== undefined) {
       const thrSetting = await this.prisma.settings.findUnique({
         where: { key: 'shipping.free_threshold' },
       });
@@ -379,14 +428,17 @@ export class DeliveriesService implements OnModuleInit {
         thresholdReached = true;
       }
     }
-    const freeShippingActive = isGlobalFree || Boolean(dto.freeShippingCoupon) || thresholdReached;
+    const freeShippingActive =
+      isGlobalFree || Boolean(dto.freeShippingCoupon) || allItemsProductFree || thresholdReached;
     const freeShippingReason = isGlobalFree
       ? 'GLOBAL_FREE'
       : dto.freeShippingCoupon
         ? 'COUPON'
-        : thresholdReached
-          ? 'THRESHOLD'
-          : null;
+        : allItemsProductFree
+          ? 'PRODUCT_FREE'
+          : thresholdReached
+            ? 'THRESHOLD'
+            : null;
 
     const companies = await this.prisma.deliveryCompany.findMany({
       where: dto.includeInactive ? {} : { isActive: true },
@@ -462,7 +514,9 @@ export class DeliveriesService implements OnModuleInit {
             ? 'Livraison gratuite activée'
             : dto.freeShippingCoupon
               ? 'Livraison offerte (Code promo)'
-              : 'Livraison gratuite (seuil atteint)'
+              : allItemsProductFree
+                ? 'Livraison gratuite (Article offert)'
+                : 'Livraison gratuite (seuil atteint)'
           : matchedLabel,
         usedFallback,
         available: finalFee !== null,

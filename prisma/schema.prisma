@@ -491,6 +491,7 @@ model Product {
   status           ProductStatus @default(DRAFT)
   isFeatured       Boolean       @default(false)
   isComparable     Boolean       @default(true)
+  freeDelivery     Boolean       @default(false)
   publishedAt      DateTime?
   metaTitle        String?
   metaTitleAr      String?
