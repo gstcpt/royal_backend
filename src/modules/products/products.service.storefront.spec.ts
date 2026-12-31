@@ -93,4 +93,54 @@ describe('ProductsService.findStorefront compact lists', () => {
     expect(result.data[0].primaryImage).toBe(inlineImage);
     expect(result.data[0].variants[0].imageUrl).toBe(inlineImage);
   });
+
+  it('returns the updated product when hiding (ACTIVE -> INACTIVE) instead of throwing 404', async () => {
+    const existing = {
+      ...product,
+      status: 'ACTIVE',
+      deletedAt: null,
+      publishedAt: new Date(),
+      basePrice: 5,
+      taxRate: 19,
+      weight: null,
+      supplierId: null,
+      categoryId: null,
+      brandId: null,
+      isComparable: true,
+      freeDelivery: false,
+      variants: [],
+      images: [],
+    };
+    const updatedRow = { ...existing, status: 'INACTIVE' };
+    const findFirst = jest
+      .fn()
+      .mockResolvedValueOnce(existing)
+      .mockResolvedValueOnce(updatedRow);
+    const update = jest.fn().mockResolvedValue(updatedRow);
+    const prisma = {
+      product: {
+        findFirst,
+        update,
+      },
+      user: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+    };
+    const service = new ProductsService(prisma as any);
+
+    const result: any = await service.update('product-1', { status: 'INACTIVE' as any });
+
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'product-1' },
+        data: expect.objectContaining({ status: 'INACTIVE' }),
+      }),
+    );
+    expect(findFirst).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { id: 'product-1', deletedAt: null },
+      }),
+    );
+    expect(result.status).toBe('INACTIVE');
+  });
 });

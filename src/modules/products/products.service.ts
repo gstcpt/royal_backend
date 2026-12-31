@@ -862,9 +862,14 @@ export class ProductsService {
   /**
    * Find product by ID (admin detail)
    */
-  async findById(id: string, requestUser?: any) {
+  async findById(
+    id: string,
+    requestUser?: any,
+    options?: { staffInternal?: boolean },
+  ) {
     const roles: string[] = Array.isArray(requestUser?.roles) ? requestUser.roles : [];
-    const isStaff = roles.some((r) => r && r !== 'CLIENT');
+    const isStaff =
+      Boolean(options?.staffInternal) || roles.some((r) => r && r !== 'CLIENT');
 
     const product = await this.prisma.product.findFirst({
       where: isStaff ? { id, deletedAt: null } : { id, deletedAt: null, status: 'ACTIVE' },
@@ -1102,7 +1107,7 @@ export class ProductsService {
     }
 
     triggerNonBlockingMetaCatalogSync(this.prisma, [newProduct.id]);
-    return this.findById(newProduct.id);
+    return this.findById(newProduct.id, undefined, { staffInternal: true });
   }
 
   private async notifyClientsOfCatalogEvent(
@@ -1343,7 +1348,7 @@ export class ProductsService {
     }
 
     triggerNonBlockingMetaCatalogSync(this.prisma, [id]);
-    return this.findById(id);
+    return this.findById(id, undefined, { staffInternal: true });
   }
 
   /**

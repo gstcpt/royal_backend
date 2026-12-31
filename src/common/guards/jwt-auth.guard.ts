@@ -17,7 +17,7 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
 
     if (isPublic) {
       const req = context.switchToHttp().getRequest();
-      if (req?.headers?.authorization?.startsWith('Bearer ')) {
+      if (req?.headers?.authorization?.startsWith('Bearer ') || req?.cookies?.royal_access_token) {
         try {
           await super.canActivate(context);
         } catch {
