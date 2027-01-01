@@ -5,18 +5,22 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
+import { SystemRole } from '@royal/shared-types';
 import { OrdersService } from './orders.service';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto';
+import { UpdateOrderDetailsDto } from './dto/update-order-details.dto';
 import { QueryOrdersDto } from './dto/query-orders.dto';
 import { Public } from '../../common/decorators/public.decorator';
 import { Permissions } from '../../common/decorators/permissions.decorator';
+import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
@@ -76,6 +80,32 @@ export class OrdersController {
   ) {
     const proofToken = token || (req?.headers?.['x-order-token'] as string | undefined);
     return this.ordersService.findOne(id, { user: req?.user, proofToken });
+  }
+
+  @Patch(':id')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(SystemRole.ROOT, SystemRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'Modifier les informations d’une commande (ROOT / SUPER_ADMIN uniquement)' })
+  updateOrder(
+    @Param('id') id: string,
+    @Body() dto: UpdateOrderDetailsDto,
+    @Req() req: any,
+  ) {
+    return this.ordersService.updateOrderDetails(id, dto, req.user);
+  }
+
+  @Put(':id')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(SystemRole.ROOT, SystemRole.SUPER_ADMIN)
+  @ApiOperation({ summary: 'Modifier les informations d’une commande (ROOT / SUPER_ADMIN uniquement)' })
+  replaceOrder(
+    @Param('id') id: string,
+    @Body() dto: UpdateOrderDetailsDto,
+    @Req() req: any,
+  ) {
+    return this.ordersService.updateOrderDetails(id, dto, req.user);
   }
 
   @Patch(':id/status')

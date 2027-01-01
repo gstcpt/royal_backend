@@ -23,6 +23,7 @@ import {
   sanitizeValidMetaFbp,
 } from "../storefront-cms/utils/meta-capi.helper";
 import { CreateOrderDto } from "./dto/create-order.dto";
+import { UpdateOrderDetailsDto } from "./dto/update-order-details.dto";
 import { QueryOrdersDto } from "./dto/query-orders.dto";
 import { OrderChannel, OrderStatus, PaymentMethod } from "@royal/shared-types";
 import {
@@ -1097,6 +1098,409 @@ export class OrdersService {
     } catch {
       // Non-blocking stock-out sync
     }
+  }
+
+  async updateOrderDetails(
+    idOrReference: string,
+    dto: UpdateOrderDetailsDto,
+    user: any,
+  ) {
+    const roles: string[] = Array.isArray(user?.roles) ? user.roles : [];
+    if (!user || (!roles.includes("ROOT") && !roles.includes("SUPER_ADMIN"))) {
+      throw new ForbiddenException(
+        "Seuls les utilisateurs ROOT et SUPER_ADMIN peuvent modifier une commande.",
+      );
+    }
+
+    const order = await this.prisma.order.findFirst({
+      where: {
+        isDeleted: false,
+        OR: [{ id: idOrReference }, { reference: idOrReference }],
+      },
+      include: {
+        items: true,
+        customer: true,
+        delivery: true,
+        payments: true,
+      },
+    });
+
+    if (!order) {
+      throw new NotFoundException(`Commande introuvable : ${idOrReference}`);
+    }
+
+    const operatorName = user?.email || user?.id || "ROOT";
+    const existingAddr = ((order.shippingAddressJson || {}) as Record<string, any>);
+    const incomingAddr = dto.shippingAddress || {};
+
+    let derivedFirstName = incomingAddr.firstName ?? existingAddr.firstName ?? "";
+    let derivedLastName = incomingAddr.lastName ?? existingAddr.lastName ?? "";
+    const cleanCustomerName =
+      dto.customerName !== undefined ? dto.customerName.trim() : undefined;
+    if (cleanCustomerName) {
+      const parts = cleanCustomerName.split(/\s+/);
+      if (incomingAddr.firstName === undefined) derivedFirstName = parts[0] || "";
+      if (incomingAddr.lastName === undefined) {
+        derivedLastName = parts.slice(1).join(" ") || "";
+      }
+    }
+
+    const cleanPhone =
+      dto.customerPhone !== undefined
+        ? dto.customerPhone.trim()
+        : incomingAddr.phone !== undefined
+          ? incomingAddr.phone.trim()
+          : existingAddr.phone || order.guestPhone || "";
+
+    const cleanEmail =
+      dto.customerEmail !== undefined
+        ? dto.customerEmail.trim()
+        : incomingAddr.email !== undefined
+          ? incomingAddr.email.trim()
+          : existingAddr.email || order.guestEmail || "";
+
+    const mergedShippingAddr: Record<string, any> = {
+      ...existingAddr,
+      ...(incomingAddr.street !== undefined ? { street: incomingAddr.street.trim() } : {}),
+      ...(incomingAddr.street2 !== undefined ? { street2: incomingAddr.street2.trim() } : {}),
+      ...(incomingAddr.city !== undefined ? { city: incomingAddr.city.trim() } : {}),
+      ...(incomingAddr.state !== undefined ? { state: incomingAddr.state.trim() } : {}),
+      ...(incomingAddr.postalCode !== undefined ? { postalCode: incomingAddr.postalCode.trim() } : {}),
+      ...(incomingAddr.country !== undefined ? { country: incomingAddr.country.trim() } : {}),
+      firstName: derivedFirstName,
+      lastName: derivedLastName,
+      phone: cleanPhone,
+      ...(cleanEmail ? { email: cleanEmail } : {}),
+    };
+
+    const nextFulfillmentType =
+      dto.fulfillmentType ?? order.fulfillmentType ?? "DELIVERY";
+
+    let nextDeliveryCompanyId: string | null =
+      dto.deliveryCompanyId !== undefined
+        ? dto.deliveryCompanyId || null
+        : order.deliveryCompanyId;
+    let nextDeliveryMethodType: DeliveryCalculationMethod | null =
+      dto.deliveryMethodType !== undefined
+        ? dto.deliveryMethodType || null
+        : order.deliveryMethodType;
+    let nextPickupShowroomId: string | null =
+      dto.pickupShowroomId !== undefined
+        ? dto.pickupShowroomId || null
+        : order.pickupShowroomId;
+
+    if (nextFulfillmentType === "SHOWROOM_PICKUP") {
+      if (dto.pickupShowroomId !== undefined && nextPickupShowroomId) {
+        const sr = await this.prisma.pointOfSale.findUnique({
+          where: { id: nextPickupShowroomId },
+        });
+        if (!sr) {
+          throw new BadRequestException("Showroom introuvable.");
+        }
+      }
+      if (dto.deliveryCompanyId === undefined) {
+        nextDeliveryCompanyId = null;
+        nextDeliveryMethodType = null;
+      }
+    } else if (nextDeliveryCompanyId) {
+      const comp = await this.prisma.deliveryCompany.findUnique({
+        where: { id: nextDeliveryCompanyId },
+      });
+      if (!comp) {
+        throw new BadRequestException("Société de livraison introuvable.");
+      }
+      if (dto.deliveryMethodType === undefined) {
+        nextDeliveryMethodType = comp.defaultMethod;
+      }
+    }
+
+    const nextShippingAmount =
+      dto.shippingAmount !== undefined
+        ? Decimal.max(0, new Decimal(dto.shippingAmount))
+        : nextFulfillmentType === "SHOWROOM_PICKUP" && dto.fulfillmentType === "SHOWROOM_PICKUP"
+          ? new Decimal(0)
+          : new Decimal(order.shippingAmount || 0);
+
+    // Prepare updated items list
+    const existingItemMap = new Map(order.items.map((it) => [it.id, it]));
+    const finalItems: Array<{
+      id?: string;
+      productId: string;
+      variantId: string | null;
+      productName: string;
+      variantName: string | null;
+      sku: string;
+      imageUrl: string | null;
+      unitPrice: Decimal;
+      discountPrice: Decimal | null;
+      taxRate: Decimal;
+      quantity: number;
+      totalPrice: Decimal;
+    }> = [];
+
+    if (Array.isArray(dto.items) && dto.items.length > 0) {
+      for (const line of dto.items) {
+        const prev = line.id ? existingItemMap.get(line.id) : undefined;
+        if (prev) {
+          const unitPrice =
+            line.unitPrice !== undefined
+              ? Decimal.max(0, new Decimal(line.unitPrice))
+              : new Decimal(prev.unitPrice);
+          const quantity = Math.max(1, Number(line.quantity ?? prev.quantity ?? 1));
+          const totalPrice = unitPrice.times(quantity);
+          finalItems.push({
+            id: prev.id,
+            productId: prev.productId,
+            variantId: prev.variantId,
+            productName:
+              line.productName !== undefined
+                ? line.productName.trim() || prev.productName
+                : prev.productName,
+            variantName:
+              line.variantName !== undefined ? line.variantName : prev.variantName,
+            sku: line.sku !== undefined ? line.sku.trim() || prev.sku : prev.sku,
+            imageUrl: prev.imageUrl,
+            unitPrice,
+            discountPrice: prev.discountPrice,
+            taxRate: new Decimal(prev.taxRate || 0.19),
+            quantity,
+            totalPrice,
+          });
+        } else if (line.productId) {
+          const prod = await this.prisma.product.findUnique({
+            where: { id: line.productId },
+            include: { images: { orderBy: [{ isPrimary: "desc" }, { sortOrder: "asc" }], take: 1 } },
+          });
+          if (!prod) {
+            throw new BadRequestException(`Article introuvable : ${line.productId}`);
+          }
+          const unitPrice = Decimal.max(
+            0,
+            new Decimal(
+              line.unitPrice !== undefined
+                ? line.unitPrice
+                : prod.discountPrice ?? prod.sellingPrice,
+            ),
+          );
+          const quantity = Math.max(1, Number(line.quantity ?? 1));
+          finalItems.push({
+            productId: prod.id,
+            variantId: line.variantId || null,
+            productName: line.productName?.trim() || prod.name,
+            variantName: line.variantName ?? null,
+            sku: line.sku?.trim() || prod.sku,
+            imageUrl: prod.images?.[0]?.url || null,
+            unitPrice,
+            discountPrice: null,
+            taxRate: new Decimal(prod.taxRate || 0.19),
+            quantity,
+            totalPrice: unitPrice.times(quantity),
+          });
+        }
+      }
+      if (finalItems.length === 0) {
+        throw new BadRequestException("Une commande doit contenir au moins un article.");
+      }
+    } else {
+      for (const prev of order.items) {
+        finalItems.push({
+          id: prev.id,
+          productId: prev.productId,
+          variantId: prev.variantId,
+          productName: prev.productName,
+          variantName: prev.variantName,
+          sku: prev.sku,
+          imageUrl: prev.imageUrl,
+          unitPrice: new Decimal(prev.unitPrice),
+          discountPrice: prev.discountPrice,
+          taxRate: new Decimal(prev.taxRate || 0.19),
+          quantity: prev.quantity,
+          totalPrice: new Decimal(prev.totalPrice),
+        });
+      }
+    }
+
+    const subtotalAmount = finalItems.reduce(
+      (sum, it) => sum.plus(it.totalPrice),
+      new Decimal(0),
+    );
+    const nextDiscountAmount = Decimal.min(
+      subtotalAmount,
+      dto.discountAmount !== undefined
+        ? Decimal.max(0, new Decimal(dto.discountAmount))
+        : new Decimal(order.discountAmount || 0),
+    );
+    const subtotalAfterDiscount = Decimal.max(0, subtotalAmount.minus(nextDiscountAmount));
+    const taxAmount = calculateTaxInclusiveTotals(
+      finalItems.map((it) => ({
+        amountTtc: it.totalPrice,
+        taxRate: it.taxRate,
+      })),
+      nextDiscountAmount,
+    ).taxAmount;
+    const totalAmount = subtotalAfterDiscount.plus(nextShippingAmount);
+
+    const updatedOrder = await this.prisma.$transaction(async (tx) => {
+      if (Array.isArray(dto.items) && dto.items.length > 0) {
+        const keptIds = new Set(finalItems.map((it) => it.id).filter(Boolean) as string[]);
+        for (const existing of order.items) {
+          if (!keptIds.has(existing.id)) {
+            await tx.orderItem.delete({ where: { id: existing.id } });
+          }
+        }
+        for (const line of finalItems) {
+          if (line.id) {
+            await tx.orderItem.update({
+              where: { id: line.id },
+              data: {
+                productName: line.productName,
+                variantName: line.variantName,
+                sku: line.sku,
+                unitPrice: line.unitPrice,
+                quantity: line.quantity,
+                totalPrice: line.totalPrice,
+              },
+            });
+          } else {
+            await tx.orderItem.create({
+              data: {
+                orderId: order.id,
+                productId: line.productId,
+                variantId: line.variantId,
+                productName: line.productName,
+                variantName: line.variantName,
+                sku: line.sku,
+                imageUrl: line.imageUrl,
+                unitPrice: line.unitPrice,
+                taxRate: line.taxRate,
+                quantity: line.quantity,
+                totalPrice: line.totalPrice,
+              },
+            });
+          }
+        }
+      }
+
+      const nextGuestName =
+        cleanCustomerName !== undefined
+          ? cleanCustomerName || order.guestName
+          : `${derivedFirstName} ${derivedLastName}`.trim() || order.guestName;
+
+      await tx.order.update({
+        where: { id: order.id },
+        data: {
+          guestName: nextGuestName,
+          ...(cleanPhone ? { guestPhone: cleanPhone } : {}),
+          ...(cleanEmail ? { guestEmail: cleanEmail } : {}),
+          shippingAddressJson: mergedShippingAddr as any,
+          billingAddressJson: mergedShippingAddr as any,
+          fulfillmentType: nextFulfillmentType,
+          deliveryCompanyId: nextDeliveryCompanyId,
+          deliveryMethodType: nextDeliveryMethodType,
+          pickupShowroomId: nextPickupShowroomId,
+          subtotalAmount,
+          discountAmount: nextDiscountAmount,
+          taxAmount,
+          shippingAmount: nextShippingAmount,
+          totalAmount,
+          ...(dto.notes !== undefined ? { notes: dto.notes } : {}),
+          isUpdated: true,
+          updatedBy: operatorName,
+        },
+      });
+
+      if (order.delivery && nextDeliveryCompanyId !== order.delivery.companyId) {
+        await tx.delivery.update({
+          where: { id: order.delivery.id },
+          data: { companyId: nextDeliveryCompanyId },
+        });
+      }
+
+      await tx.payment.updateMany({
+        where: { orderId: order.id, status: "PENDING" as any },
+        data: { amount: totalAmount },
+      });
+
+      const changesSummary: string[] = [];
+      if (dto.shippingAddress || cleanCustomerName || cleanPhone) {
+        changesSummary.push(
+          `Livraison: ${mergedShippingAddr.street || ""}, ${mergedShippingAddr.city || ""} (${mergedShippingAddr.state || ""})`,
+        );
+      }
+      if (dto.shippingAmount !== undefined || dto.deliveryCompanyId !== undefined) {
+        changesSummary.push(`Frais livraison: ${nextShippingAmount.toFixed(3)} TND`);
+      }
+      if (dto.items?.length || dto.discountAmount !== undefined) {
+        changesSummary.push(`Total TTC: ${totalAmount.toFixed(3)} TND`);
+      }
+
+      await tx.orderStatusHistory.create({
+        data: {
+          orderId: order.id,
+          fromStatus: order.status,
+          toStatus: order.status,
+          changedBy: operatorName,
+          comment:
+            dto.editReason?.trim() ||
+            `Édition commande par ROOT/SUPER_ADMIN (${changesSummary.join(" | ") || "Mise à jour fiche"})`,
+        },
+      });
+
+      await syncOrderErpDocuments(tx, order.id, {
+        oldStatus: order.status,
+        newStatus: order.status,
+        operatorName,
+        inventoryService: this.inventoryService,
+      });
+
+      return tx.order.findUnique({
+        where: { id: order.id },
+        include: {
+          customer: {
+            select: {
+              id: true,
+              userId: true,
+              firstName: true,
+              lastName: true,
+              email: true,
+              phone: true,
+            },
+          },
+          items: {
+            include: {
+              product: {
+                select: { id: true, name: true, nameAr: true, slug: true },
+              },
+              variant: { select: { id: true, sku: true, name: true } },
+            },
+          },
+          statusHistory: { orderBy: { createdAt: "desc" } },
+          payments: true,
+          delivery: {
+            include: {
+              company: { select: { id: true, name: true, code: true } },
+            },
+          },
+          deliveryCompany: {
+            select: { id: true, name: true, code: true, defaultMethod: true },
+          },
+          pickupShowroom: {
+            include: {
+              warehouse: { select: { id: true, name: true, code: true } },
+            },
+          },
+          stockTransfers: {
+            include: {
+              fromWarehouse: { select: { id: true, name: true, code: true } },
+              toWarehouse: { select: { id: true, name: true, code: true } },
+            },
+          },
+          invoices: true,
+        },
+      });
+    });
+
+    return updatedOrder;
   }
 
   async updateStatus(
